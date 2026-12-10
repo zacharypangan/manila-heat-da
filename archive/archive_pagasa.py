@@ -65,8 +65,12 @@ def main() -> int:
             r = requests.get(url, timeout=60, headers={"User-Agent": "heat-poc-archiver/0.1"})
             r.raise_for_status()
         except Exception as exc:
-            log.error("%s: %s", url, exc)
-            failures += 1
+            if name in URLS:
+                log.error("%s: %s", url, exc)
+                failures += 1
+            else:
+                # Linked products (e.g. forecast maps) are not served outside the hot season.
+                log.warning("linked file not available: %s (%s)", url, exc)
             continue
         if name.endswith(".html"):
             for link in sorted(set(LINK_RE.findall(r.text))):
