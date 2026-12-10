@@ -44,7 +44,7 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["rh"] = relative_humidity(df.t2m, df.td2m)
     df["hour"] = df.valid_time.dt.hour
-    df["doy"] = df.valid_time.dt.dayofyear
+    df["doy"] = df.valid_time.dt.day_of_year
     return df
 
 
