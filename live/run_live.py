@@ -40,7 +40,7 @@ from heatda.static import MAP_BOX, at_points  # noqa: E402
 log = logging.getLogger("run_live")
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 LIVE_STATIONS = {"RPLL": (14.5086, 121.0196), "RPLS": (14.4947, 120.9114)}
-OI = dict(length_km=20.0, ratio=0.5)
+OI = dict(length_km=20.0, ratio=0.25)  # L 20-40 km, r 0.25 best in held-out tests (Dec 2026)
 CYCLE_TAU_H = 12.0  # increment weight exp(-lead / tau); revisit after evaluation
 
 
