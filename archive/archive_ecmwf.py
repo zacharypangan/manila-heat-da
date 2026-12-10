@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import logging
+import signal
 import sys
 import tempfile
 from pathlib import Path
@@ -55,6 +56,30 @@ PRODUCTS = [
 
 log = logging.getLogger("archive_ecmwf")
 
+# The download library retries a 503 up to 500 times, 2 minutes apart, which
+# once held a run for 8+ hours. Each retrieval gets a time limit instead, and
+# a run that times out moves on to the next mirror; whatever is still missing
+# is picked up 6 hours later (AWS keeps old runs).
+RETRIEVE_TIMEOUT_S = 20 * 60
+FALLBACK_SOURCES = ["aws", "google", "ecmwf"]
+
+
+class RetrieveTimeout(Exception):
+    pass
+
+
+def _on_alarm(signum, frame):
+    raise RetrieveTimeout()
+
+
+def retrieve_with_timeout(client: Client, **request) -> None:
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(RETRIEVE_TIMEOUT_S)
+    try:
+        client.retrieve(**request)
+    finally:
+        signal.alarm(0)
+
 
 def crop(ds: xr.Dataset) -> xr.Dataset:
     """Crop a global lat/lon dataset to the box (handles either lat order)."""
@@ -76,7 +101,7 @@ def grib_to_netcdf(grib: Path, out_nc: Path) -> list[Path]:
     return written
 
 
-def archive_one(client: Client, prod: dict, run_date: dt.date, hour: int,
+def archive_one(clients: list, prod: dict, run_date: dt.date, hour: int,
                 out_root: Path, dry_run: bool) -> bool:
     stamp = f"{run_date:%Y%m%d}{hour:02d}"
     out_dir = out_root / REGION / prod["name"] / f"{run_date:%Y}" / f"{run_date:%m}"
@@ -96,18 +121,32 @@ def archive_one(client: Client, prod: dict, run_date: dt.date, hour: int,
                        target=str(grib))
         if prod["resol"] == "0p1":
             request["levtype"] = "sfc"
-        try:
-            client.retrieve(**request)
-        except Exception as exc:  # retry param by param, some may not exist for this model
-            log.warning("%s %s full request failed (%s); retrying per parameter",
-                        prod["name"], stamp, exc)
+        done, timeouts = False, 0
+        for client in clients:
+            try:
+                retrieve_with_timeout(client, **request)
+                done = True
+                break
+            except RetrieveTimeout:
+                timeouts += 1
+                log.warning("%s %s: no answer from %s within %d min, trying next mirror",
+                            prod["name"], stamp, getattr(client, "source", "?"), RETRIEVE_TIMEOUT_S // 60)
+            except Exception as exc:
+                log.warning("%s %s: %s failed (%s)", prod["name"], stamp, getattr(client, "source", "?"), exc)
+                break  # likely a missing parameter: fall through to per-parameter retry
+        if not done and timeouts == len(clients):
+            log.error("%s %s: every mirror timed out; will retry next run", prod["name"], stamp)
+            return False
+        if not done:  # retry param by param on the first mirror, some may not exist for this model
+            client = clients[0]
+            log.warning("%s %s full request failed; retrying per parameter", prod["name"], stamp)
             ok_any = False
             with open(grib, "wb") as sink:
                 for param in prod["params"]:
                     part = Path(tmp) / f"{param}.grib2"
                     try:
-                        client.retrieve(**{**request, "param": param, "target": str(part)})
-                    except Exception as exc2:
+                        retrieve_with_timeout(client, **{**request, "param": param, "target": str(part)})
+                    except (Exception, RetrieveTimeout) as exc2:
                         log.warning("  %s missing: %s", param, exc2)
                         continue
                     sink.write(part.read_bytes())
@@ -140,14 +179,15 @@ def main() -> int:
     for prod in PRODUCTS:
         if args.only and prod["name"] not in args.only:
             continue
-        client = Client(source=args.source, model=prod["model"], resol=prod["resol"])
+        sources = [args.source] + [x for x in FALLBACK_SOURCES if x != args.source]
+        clients = [Client(source=x, model=prod["model"], resol=prod["resol"]) for x in sources]
         for off in offsets:
             run_date = today + dt.timedelta(days=off)
             for hour in prod["runs"]:
                 run_time = dt.datetime.combine(run_date, dt.time(hour), dt.timezone.utc)
                 if now - run_time < dt.timedelta(hours=9):  # not published yet
                     continue
-                if not archive_one(client, prod, run_date, hour, args.out, args.dry_run):
+                if not archive_one(clients, prod, run_date, hour, args.out, args.dry_run):
                     failures += 1
     log.info("done, %d failure(s)", failures)
     return 1 if failures else 0
