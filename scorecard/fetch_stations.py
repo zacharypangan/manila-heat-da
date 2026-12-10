@@ -26,9 +26,10 @@ YEAR_FILE = BASE + "/access/by-year/{year}/parquet/GHCNh_{sid}_{year}.parquet"
 # Metro Manila plus a small margin (catches Sangley Point, Cavite).
 BOX = dict(lat_min=14.30, lat_max=14.90, lon_min=120.80, lon_max=121.20)
 
-# In GHCNh a non-empty <var>_Quality_Code means the value failed a QC check;
-# source information is in separate columns. Counts are logged so this
-# assumption can be checked on the first run.
+# GHCNh quality codes: ISD-style digits (0, 1, 4, 5, 9 = passed; 2, 3, 6, 7 =
+# suspect or erroneous) and GHCNh letter flags (any letter = failed a GHCNh
+# check). Masked codes are counted in the log.
+BAD_DIGITS = {"2", "3", "6", "7"}
 
 log = logging.getLogger("fetch_stations")
 HEADERS = {"User-Agent": "heat-poc/0.1"}
@@ -75,7 +76,8 @@ def tidy(raw: pd.DataFrame, sid: str) -> pd.DataFrame:
         vals = pd.to_numeric(raw[col], errors="coerce") if col else pd.Series(float("nan"), index=raw.index)
         if qc:
             code = raw[qc].astype("string").str.strip().fillna("")
-            bad = code.ne("") & code.str.lower().ne("nan") & code.str.lower().ne("none")
+            bad = code.isin(BAD_DIGITS) | code.str.fullmatch(r"[A-Za-z]+").fillna(False)
+            bad &= ~code.str.lower().isin(["nan", "none"])
             counts = code[bad].value_counts().to_dict()
             if counts:
                 log.info("%s %s QC flags masked: %s", sid, var, counts)
