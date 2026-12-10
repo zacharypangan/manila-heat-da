@@ -8,9 +8,12 @@ DATA="${HEAT_POC_DATA:-${REPO}/data}"
 LOG_DIR="${REPO}/logs"
 mkdir -p "${LOG_DIR}"
 LOG="${LOG_DIR}/archive_$(date -u +%Y%m).log"
+# Skip this run if the previous one is still going.
+exec 9>"${LOG_DIR}/.archive.lock"
+flock -n 9 || { echo "$(date -u +%FT%TZ) previous run still active, skipping" >> "${LOG}"; exit 0; }
 {
   echo "=== $(date -u +%FT%TZ) start"
-  "${PY}" "${REPO}/archive/archive_ecmwf.py" --out "${DATA}/ecmwf"; ec1=$?
+  "${PY}" "${REPO}/archive/archive_ecmwf.py" --source "${ECMWF_SOURCE:-aws}" --out "${DATA}/ecmwf"; ec1=$?
   "${PY}" "${REPO}/archive/archive_pagasa.py" --out "${DATA}/pagasa"; ec2=$?
   echo "=== $(date -u +%FT%TZ) end ecmwf=${ec1} pagasa=${ec2}"
 } >> "${LOG}" 2>&1

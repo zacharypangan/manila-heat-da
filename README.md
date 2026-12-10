@@ -41,8 +41,8 @@ archive/install_cron.sh
 ```
 
 Data goes to `data/` (git-ignored). Set `HEAT_POC_DATA=/some/big/disk` in the
-cron line to store it elsewhere. Expected size is roughly 50-60 MB per day
-(about 20 GB a year, an estimate).
+cron line to store it elsewhere. Measured size: about 7.4 MB per day (about
+2.7 GB a year) for the whole-Philippines box.
 
 What is saved each day:
 
@@ -53,8 +53,9 @@ What is saved each day:
 | AIFS Single 0.25 deg | 00, 12 | 0-72 h, 6-hourly | same (missing ones skipped) |
 | AIFS ENS 0.25 deg, 51 members | 00 | 0-72 h, 6-hourly | 2t, 2d |
 
-If the ECMWF portal is slow, pass `--source aws` (or `google`, `azure`) to
-`archive_ecmwf.py` in `run_daily.sh`.
+Downloads use the AWS mirror by default (the ECMWF portal served only
+0.1-1.5 MB/s, so a run took about an hour). Set `ECMWF_SOURCE=ecmwf` (or
+`google`, `azure`) in the cron line to switch. Overlapping runs are skipped.
 
 ## Data and licences
 

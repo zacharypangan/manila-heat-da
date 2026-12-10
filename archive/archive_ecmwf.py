@@ -2,7 +2,7 @@
 
 The ECMWF open-data portal keeps only the last ~12 runs (2-3 days), so this
 script saves the runs we need every day, cropped to a small box so the
-archive stays small (roughly 10 MB per run, ~20 GB a year).
+archive stays small (about 7.4 MB a day, ~2.7 GB a year, measured Dec 2026).
 
 Each product is downloaded as global GRIB2 (only the requested fields, via
 the index files), cropped to the box, written as NetCDF, and the global
