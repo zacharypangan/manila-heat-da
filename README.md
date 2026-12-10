@@ -11,8 +11,10 @@ PAGASA issues the Philippines' heat index advisories.
 ## Status
 
 Stage 0, archiving. ECMWF's open-data portal keeps only the last 2-3 days of
-forecasts, so a cron job saves the runs we need over a small Metro Manila box
-(13.5-15.5 N, 120-122 E), plus PAGASA's public heat index products.
+forecasts, so a cron job saves the runs we need over the whole Philippines
+(4.5-21.5 N, 116-127 E), plus PAGASA's public heat index products. The first
+runs (10 Dec 2026) used a Metro Manila box and sit directly under `data/ecmwf/`;
+later runs go under `data/ecmwf/ph/`.
 
 | Stage | What | When |
 | --- | --- | --- |
@@ -39,7 +41,8 @@ archive/install_cron.sh
 ```
 
 Data goes to `data/` (git-ignored). Set `HEAT_POC_DATA=/some/big/disk` in the
-cron line to store it elsewhere. Expected size is a few MB per day.
+cron line to store it elsewhere. Expected size is roughly 50-60 MB per day
+(about 20 GB a year, an estimate).
 
 What is saved each day:
 

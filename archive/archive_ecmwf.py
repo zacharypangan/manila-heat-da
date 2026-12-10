@@ -1,8 +1,8 @@
-"""Archive ECMWF open-data forecasts over a Metro Manila box.
+"""Archive ECMWF open-data forecasts over a Philippines box.
 
 The ECMWF open-data portal keeps only the last ~12 runs (2-3 days), so this
 script saves the runs we need every day, cropped to a small box so the
-archive stays small (a few MB per run).
+archive stays small (roughly 10 MB per run, ~20 GB a year).
 
 Each product is downloaded as global GRIB2 (only the requested fields, via
 the index files), cropped to the box, written as NetCDF, and the global
@@ -29,9 +29,13 @@ import cfgrib
 import xarray as xr
 from ecmwf.opendata import Client
 
-# Metro Manila plus margin (Manila Bay, Laguna de Bay, Cavite, Rizal, Bulacan).
-LAT_N, LAT_S = 15.5, 13.5
-LON_W, LON_E = 120.0, 122.0
+# Whole Philippines (PAR land areas plus margin). Metro Manila is a subset.
+# Output goes under <out>/<REGION>/ so archives from different boxes never mix
+# (Dec 2026 runs before this change used a 13.5-15.5N, 120-122E box, saved
+# directly under <out>/<product>/).
+REGION = "ph"
+LAT_N, LAT_S = 21.5, 4.5
+LON_W, LON_E = 116.0, 127.0
 
 # Surface parameters for heat index and its drivers. Missing ones are skipped.
 SFC_PARAMS = ["2t", "2d", "10u", "10v", "msl", "tp", "tcc"]
@@ -75,7 +79,7 @@ def grib_to_netcdf(grib: Path, out_nc: Path) -> list[Path]:
 def archive_one(client: Client, prod: dict, run_date: dt.date, hour: int,
                 out_root: Path, dry_run: bool) -> bool:
     stamp = f"{run_date:%Y%m%d}{hour:02d}"
-    out_dir = out_root / prod["name"] / f"{run_date:%Y}" / f"{run_date:%m}"
+    out_dir = out_root / REGION / prod["name"] / f"{run_date:%Y}" / f"{run_date:%m}"
     out_nc = out_dir / f"{prod['name']}_{stamp}.nc"
     if out_nc.exists() or list(out_dir.glob(f"{out_nc.stem}_part*.nc")):
         log.info("skip %s %s (already archived)", prod["name"], stamp)
