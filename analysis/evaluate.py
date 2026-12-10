@@ -62,10 +62,11 @@ def load(data: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 def oi_at_station(pred: pd.DataFrame, st: pd.DataFrame, h: str) -> pd.DataFrame:
     """Analysis at held-out station h from the other stations, for every (L, ratio)."""
     idx = ["init_time", "lead_h", "valid_time"]
-    wide = pred.pivot_table(index=idx, columns="station_id",
-                            values=["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"], aggfunc="first")
-    others = [s for s in st.station_id if s != h and s in wide["t2m_obs"].columns]
-    if h not in wide["t2m_bg"].columns or not others:
+    cols = ["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"]
+    wide = pred.drop_duplicates(idx + ["station_id"]).set_index(idx + ["station_id"])[cols].unstack("station_id")
+    present = set(wide["t2m_bg"].columns)
+    others = [s for s in st.station_id if s != h and s in present]
+    if h not in present or not others:
         return pd.DataFrame()
     pos = st.set_index("station_id")
     inn_t = (wide["t2m_obs"][others] - wide["t2m_bg"][others]).to_numpy()
