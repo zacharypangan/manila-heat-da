@@ -3,3 +3,5 @@ logs/
 .venv/
 __pycache__/
 *.idx
+scorecard/results/*.csv
+scorecard/results/scorecard.md
