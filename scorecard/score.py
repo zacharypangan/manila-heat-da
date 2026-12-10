@@ -43,12 +43,12 @@ def load_obs(path: Path) -> pd.DataFrame:
     return obs[["station_id", "valid_time", "t2m_obs", "td2m_obs", "hi_obs"]]
 
 
-def load_forecasts(folder: Path) -> pd.DataFrame:
+def load_forecasts(folder: Path, min_lead: int = 1) -> pd.DataFrame:
     files = [f for f in sorted(folder.glob("*.parquet")) if "-members_" not in f.name]
     fc = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
     fc["valid_time"] = pd.to_datetime(fc["valid_time"], utc=True)
     fc["init_time"] = pd.to_datetime(fc["init_time"], utc=True)
-    fc = fc[fc.valid_time.dt.hour.isin(SYNOPTIC_HOURS) & (fc.lead_h > 0)]
+    fc = fc[fc.valid_time.dt.hour.isin(SYNOPTIC_HOURS) & (fc.lead_h >= min_lead)]
     fc["hi"] = heat_index_from_td(fc.t2m, fc.td2m)
     fc["day"] = np.ceil(fc.lead_h / 24).astype(int)
     fc["season"] = fc.init_time.dt.year

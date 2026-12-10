@@ -16,13 +16,16 @@ forecasts, so a cron job saves the runs we need over the whole Philippines
 runs (10 Dec 2026) used a Metro Manila box and sit directly under `data/ecmwf/`;
 later runs go under `data/ecmwf/ph/`.
 
-| Stage | What | When |
-| --- | --- | --- |
-| 0 | Archive ECMWF open data and PAGASA heat index products | Dec 2026 onward |
-| 1 | Scorecard of raw IFS and AIFS heat index vs stations, 2025-2026 hot seasons | Jan 2027 |
-| 2 | Background: bias-corrected, downscaled 1 km temperature and dew point | Jan-Feb 2027 |
-| 3 | Analysis: optimal interpolation of stations (then satellite) | Feb 2027 |
-| 4 | Live test vs raw IFS, AIFS and PAGASA | Mar-May 2027 |
+| Stage | What | Code | Run |
+| --- | --- | --- | --- |
+| 0 | Archive ECMWF open data and PAGASA heat index products | `archive/` | cron, `archive/install_cron.sh` |
+| 1 | Scorecard of raw IFS ENS and AIFS heat index vs stations | `scorecard/` | `scorecard/run_stage1.sh` |
+| 2 | Background: bias correction (step 1), 1 km place covariates (step 2) | `background/`, `heatda/` | `background/run_bias.sh` |
+| 3 | Analysis: optimal interpolation of station innovations, plus cycling | `analysis/`, `heatda/model.py` | `analysis/run_eval.sh` |
+| 4 | Live maps: latest run + live METARs from NAIA and Sangley Point | `live/` | `live/run_live.sh` |
+
+Results so far: `scorecard/results/README.md`, `background/results/README.md`.
+Under Slurm, submit from the repo root (`sbatch -p cpu -D . script.sh`).
 
 ## Set up the archive job (Linux server)
 

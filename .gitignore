@@ -7,3 +7,5 @@ scorecard/results/*.csv
 scorecard/results/scorecard.md
 background/results/*.csv
 background/results/bias_results.md
+analysis/results/*.csv
+analysis/results/evaluation.md

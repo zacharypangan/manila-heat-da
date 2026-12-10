@@ -1,0 +1,196 @@
+"""Stage 4: live heat index analysis and day 1-3 forecast maps for Metro Manila.
+
+1. Take the latest archived forecast run (AIFS Single by default) from the
+   stage 0 archive and interpolate it to the 1 km grid.
+2. Correct it with the background model trained on all past hot seasons
+   (time + place corrections), giving 1 km T, Td and heat index.
+3. Fetch the latest METAR reports from NAIA (RPLL) and Sangley Point (RPLS)
+   from aviationweather.gov, and run optimal interpolation at the latest
+   synoptic hour: the analysis map.
+4. Carry the analysis increment into the forecast with a weight that decays
+   with lead time (simple cycling).
+Writes a NetCDF file and a PNG of the analysis and the day 1-3 14:00 PHT maps.
+
+Usage:
+    python live/run_live.py --data data --out data/live
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import logging
+import sys
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+import requests
+import xarray as xr
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scorecard"))
+from heatda.heat import PAGASA_LEVELS, heat_index_from_td  # noqa: E402
+from heatda.model import BackgroundModel, add_time_features, oi_weights  # noqa: E402
+from heatda.static import MAP_BOX, at_points  # noqa: E402
+
+log = logging.getLogger("run_live")
+METAR_URL = "https://aviationweather.gov/api/data/metar"
+LIVE_STATIONS = {"RPLL": (14.5086, 121.0196), "RPLS": (14.4947, 120.9114)}
+OI = dict(length_km=20.0, ratio=0.5)
+CYCLE_TAU_H = 12.0  # increment weight exp(-lead / tau); revisit after evaluation
+
+
+def latest_run(archive: Path, product: str) -> xr.Dataset:
+    files = sorted((archive / product).rglob("*.nc"))
+    if not files:
+        raise FileNotFoundError(f"no archived runs under {archive / product}")
+    stamp = max(f.name.split("_")[1][:10] for f in files)
+    parts = [xr.open_dataset(f) for f in files if f.name.split("_")[1][:10] == stamp]
+    ds = xr.merge([p[[v for v in ("t2m", "d2m") if v in p]] for p in parts], compat="override")
+    log.info("using %s run %s", product, stamp)
+    ds.attrs["run"] = stamp
+    return ds
+
+
+def model_for(product: str, data: Path) -> BackgroundModel:
+    name = {"aifs-single": "aifs-single", "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}[product]
+    cache = data / "models" / f"{name}.joblib"
+    if cache.exists():
+        return joblib.load(cache)
+    from evaluate import load  # analysis/evaluate.py
+    df, _ = load(data)
+    m = BackgroundModel(use_place=True).fit(df[df.model == name])
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(m, cache)
+    log.info("trained and cached %s", cache)
+    return m
+
+
+def fetch_metars() -> pd.DataFrame:
+    r = requests.get(METAR_URL, params={"ids": ",".join(LIVE_STATIONS), "format": "json", "hours": 12},
+                     timeout=60, headers={"User-Agent": "heat-poc/0.1"})
+    r.raise_for_status()
+    rows = []
+    for m in r.json():
+        if m.get("temp") is None or m.get("dewp") is None:
+            continue
+        t = pd.to_datetime(m["obsTime"], unit="s", utc=True)
+        rows.append(dict(station=m["icaoId"], time=t, t2m=float(m["temp"]), td2m=float(m["dewp"])))
+    return pd.DataFrame(rows)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--data", type=Path, default=Path("data"))
+    ap.add_argument("--product", default="aifs-single", choices=["aifs-single", "ifs-0p25", "ifs-0p1"])
+    ap.add_argument("--out", type=Path, default=Path("data/live"))
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    sys.path.insert(0, str(ROOT / "analysis"))
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    fc = latest_run(args.data / "ecmwf" / "ph", args.product)
+    static = xr.open_dataset(args.data / "static" / "covariates.nc")
+    grid = static.sel(latitude=slice(MAP_BOX["lat_max"], MAP_BOX["lat_min"]),
+                      longitude=slice(MAP_BOX["lon_min"], MAP_BOX["lon_max"]))
+    lat2d, lon2d = np.meshgrid(grid.latitude.values, grid.longitude.values, indexing="ij")
+    pts_lat = np.concatenate([lat2d.ravel(), [v[0] for v in LIVE_STATIONS.values()]])
+    pts_lon = np.concatenate([lon2d.ravel(), [v[1] for v in LIVE_STATIONS.values()]])
+    n_grid = lat2d.size
+
+    init = pd.Timestamp(fc.time.values).tz_localize("UTC")
+    fcs = fc.sortby("latitude").interp(latitude=xr.DataArray(pts_lat, dims="p"),
+                                       longitude=xr.DataArray(pts_lon, dims="p"))
+    steps = pd.to_timedelta(fc.step.values)
+    cov = pd.DataFrame(at_points(static, pts_lat, pts_lon))
+    frames = []
+    for i, step in enumerate(steps):
+        f = cov.copy()
+        f["t2m"] = fcs.t2m.isel(step=i).values - 273.15
+        f["td2m"] = fcs.d2m.isel(step=i).values - 273.15
+        f["valid_time"] = init + step
+        f["lead_h"] = int(step / pd.Timedelta(hours=1))
+        f["p"] = np.arange(len(pts_lat))
+        frames.append(f)
+    df = add_time_features(pd.concat(frames, ignore_index=True))
+    model = model_for(args.product, args.data)
+    pred = model.predict(df)
+
+    # Analysis at the latest valid time with live reports within 30 minutes.
+    metars = fetch_metars()
+    log.info("METARs:\n%s", metars.to_string(index=False) if len(metars) else "none")
+    an_time, inc_t, inc_td = None, np.zeros(n_grid), np.zeros(n_grid)
+    for vt in sorted(pred.valid_time.unique(), reverse=True):
+        near = metars[(metars.time - vt).abs() <= pd.Timedelta(minutes=30)] if len(metars) else metars
+        if len(near) == 0:
+            continue
+        near = near.sort_values("time").drop_duplicates("station", keep="last")
+        idx = [n_grid + list(LIVE_STATIONS).index(s) for s in near.station]
+        bg = pred[(pred.valid_time == vt)].set_index("p")
+        d_t = near.t2m.to_numpy() - bg.loc[idx, "t2m_bg"].to_numpy()
+        d_td = near.td2m.to_numpy() - bg.loc[idx, "td2m_bg"].to_numpy()
+        w = oi_weights(lat2d.ravel(), lon2d.ravel(), [LIVE_STATIONS[s][0] for s in near.station],
+                       [LIVE_STATIONS[s][1] for s in near.station], **OI)
+        an_time, inc_t, inc_td = vt, w @ d_t, w @ d_td
+        log.info("analysis at %s from %s; innovations T %s Td %s", vt, list(near.station),
+                 np.round(d_t, 2), np.round(d_td, 2))
+        break
+
+    times = sorted(pred.valid_time.unique())
+    shape = (len(times),) + lat2d.shape
+    out = {k: np.full(shape, np.nan, "float32") for k in ["hi_background", "hi_forecast", "t2m", "td2m"]}
+    for i, vt in enumerate(times):
+        g = pred[(pred.valid_time == vt) & (pred.p < n_grid)].sort_values("p")
+        weight = 0.0
+        if an_time is not None and vt >= an_time:
+            weight = float(np.exp(-((vt - an_time) / pd.Timedelta(hours=1)) / CYCLE_TAU_H))
+        t = g.t2m_bg.to_numpy() + weight * inc_t
+        td = np.minimum(g.td2m_bg.to_numpy() + weight * inc_td, t)
+        out["hi_background"][i] = g.hi_bg.to_numpy().reshape(lat2d.shape)
+        out["hi_forecast"][i] = heat_index_from_td(t, td).reshape(lat2d.shape)
+        out["t2m"][i], out["td2m"][i] = t.reshape(lat2d.shape), td.reshape(lat2d.shape)
+    ds = xr.Dataset({k: (("valid_time", "latitude", "longitude"), v) for k, v in out.items()},
+                    coords={"valid_time": pd.DatetimeIndex(times).tz_convert(None),
+                            "latitude": grid.latitude.values, "longitude": grid.longitude.values},
+                    attrs={"run": fc.attrs["run"], "product": args.product,
+                           "analysis_time": str(an_time) if an_time is not None else "none",
+                           "note": "Experimental. Not an official warning. PAGASA issues heat advisories."})
+    ds["land"] = (("latitude", "longitude"), (grid.water_frac.values < 0.5))
+    stem = f"heat_{args.product}_{fc.attrs['run']}"
+    ds.to_netcdf(args.out / f"{stem}.nc")
+    plot(ds, args.out / f"{stem}.png")
+    log.info("wrote %s.nc and .png", args.out / stem)
+    return 0
+
+
+def plot(ds: xr.Dataset, path: Path) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    levels = [lv for lv, _ in PAGASA_LEVELS]
+    afternoons = [t for t in pd.DatetimeIndex(ds.valid_time.values) if t.hour == 6][:3]
+    panels = [("Analysis / first step", ds.valid_time.values[0])] if ds.attrs["analysis_time"] == "none" else \
+        [("Analysis " + ds.attrs["analysis_time"][:16] + " UTC", pd.Timestamp(ds.attrs["analysis_time"]).tz_convert(None))]
+    panels += [(f"{t:%a %d %b} 14:00 PHT", t) for t in afternoons]
+    fig, axes = plt.subplots(1, len(panels), figsize=(4 * len(panels), 5), constrained_layout=True)
+    for ax, (title, t) in zip(np.atleast_1d(axes), panels):
+        field = ds.hi_forecast.sel(valid_time=t).where(ds.land)
+        im = ax.pcolormesh(ds.longitude, ds.latitude, field, cmap="YlOrRd", vmin=27, vmax=52)
+        cs = ax.contour(ds.longitude, ds.latitude, field, levels=levels, colors="k", linewidths=0.8)
+        ax.clabel(cs, fmt="%d", fontsize=7)
+        for name, (la, lo) in LIVE_STATIONS.items():
+            ax.plot(lo, la, "k^", ms=5)
+        ax.set_title(title, fontsize=10)
+        ax.set_aspect(1 / np.cos(np.deg2rad(14.6)))
+    fig.colorbar(im, ax=axes, label="Heat index (C); lines at PAGASA levels 27/33/42/52", shrink=0.8)
+    fig.suptitle(f"Experimental Metro Manila heat index, {ds.attrs['product']} run {ds.attrs['run']} (not an official warning)",
+                 fontsize=10)
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
