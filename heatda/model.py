@@ -40,9 +40,12 @@ def _place_design(df: pd.DataFrame) -> np.ndarray:
 
 
 class BackgroundModel:
-    def __init__(self, use_place: bool = True, alpha: float = 10.0):
+    def __init__(self, use_place: bool = False, alpha_per_sample: float = 1.0):
         self.use_place = use_place
-        self.alpha = alpha
+        # Ridge penalty grows with the sample count: with only a handful of
+        # stations, the place term must stay small or it extrapolates wildly
+        # (a weak penalty gave 10-14 C errors at held-out stations, Dec 2026).
+        self.alpha_per_sample = alpha_per_sample
         self.time_models: dict = {}
         self.place_models: dict = {}
         self.scale: dict = {}
@@ -60,7 +63,7 @@ class BackgroundModel:
                 x = _place_design(d)
                 mu, sd = x.mean(0), x.std(0) + 1e-6
                 self.scale[var] = (mu, sd)
-                self.place_models[var] = Ridge(alpha=self.alpha).fit((x - mu) / sd, resid)
+                self.place_models[var] = Ridge(alpha=self.alpha_per_sample * len(x)).fit((x - mu) / sd, resid)
         return self
 
     def predict(self, df: pd.DataFrame) -> pd.DataFrame:

@@ -59,7 +59,7 @@ def load(data: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     return df, st
 
 
-def oi_at_station(pred: pd.DataFrame, st: pd.DataFrame, h: str) -> pd.DataFrame:
+def oi_at_station(pred: pd.DataFrame, st: pd.DataFrame, h: str, grid: bool = True) -> pd.DataFrame:
     """Analysis at held-out station h from the other stations, for every (L, ratio)."""
     idx = ["init_time", "lead_h", "valid_time"]
     cols = ["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"]
@@ -75,7 +75,8 @@ def oi_at_station(pred: pd.DataFrame, st: pd.DataFrame, h: str) -> pd.DataFrame:
     out = pd.DataFrame(index=wide.index)
     for col in ["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"]:
         out[col] = wide[col][h].to_numpy()
-    for L, ratio in itertools.product(L_GRID, RATIO_GRID):
+    settings = itertools.product(L_GRID, RATIO_GRID) if grid else [DEFAULT]
+    for L, ratio in settings:
         t = out.t2m_bg.to_numpy().copy()
         td = out.td2m_bg.to_numpy().copy()
         for pattern in np.unique(avail, axis=0):
@@ -130,20 +131,24 @@ def main() -> int:
                     continue
                 p_time = BackgroundModel(use_place=False).fit(train).predict(test)
                 p_full = BackgroundModel(use_place=True).fit(train).predict(test)
-                an = oi_at_station(p_full, st, h)
+                an = oi_at_station(p_time, st, h)  # OI on the time-only background (the live setup)
+                an_full = oi_at_station(p_full, st, h, grid=False)
                 if an.empty:
                     continue
+                an = an.merge(an_full[["init_time", "lead_h", "valid_time", "hi_an"]].rename(columns={"hi_an": "hi_an_place"}),
+                              on=["init_time", "lead_h", "valid_time"])
                 keep = ["init_time", "lead_h", "valid_time"]
                 base = p_full[p_full.station_id == h][keep + ["t2m", "td2m", "hi_obs", "hi_bg", "common", "day"]]
                 base = base.merge(p_time[p_time.station_id == h][keep + ["hi_bg"]].rename(columns={"hi_bg": "hi_time"}), on=keep)
                 base["hi_raw"] = heat_index_from_td(base.t2m, base.td2m)
-                an_cols = [c for c in an.columns if c.startswith("hi_an")]
+                an_cols = [c for c in an.columns if c.startswith("hi_an")]  # includes hi_an_place
                 parts.append(base.merge(an[keep + an_cols], on=keep).assign(model=model, season=s, station_id=h))
             log.info("%s season %d done", model, s)
     res = pd.concat(parts, ignore_index=True)
     res = res[res.common]
-    cols = {"raw forecast": "hi_raw", "stage 2 step 1 (time only)": "hi_time",
-            "stage 2 background (time + place)": "hi_bg", "stage 3 analysis (OI)": "hi_an"}
+    cols = {"raw forecast": "hi_raw", "background, time correction": "hi_time",
+            "analysis: time correction + OI": "hi_an",
+            "background, time + place (shrunk)": "hi_bg", "analysis: time + place + OI": "hi_an_place"}
     s1 = summarise(res[res.day == 1], cols, ["model"])
     s_station = summarise(res, cols, ["model", "station_id"])
     grid = summarise(res[res.day == 1], {c: c for c in res.columns if c.startswith("hi_an_L")}, ["model"])
@@ -156,7 +161,7 @@ def main() -> int:
     for model, d in df.groupby("model"):
         for s in sorted(d[d.common].season.unique()):
             train, test = d[d.season != s], d[d.season == s]
-            bgm = BackgroundModel(use_place=True).fit(train)
+            bgm = BackgroundModel(use_place=False).fit(train)
             p_tr, p_te = bgm.predict(train), bgm.predict(test)
 
             def with_d0(p):
@@ -189,7 +194,8 @@ def main() -> int:
         "",
         "## Unobserved place: each station held out in turn (day 1)",
         "",
-        f"OI uses L = {DEFAULT[0]:g} km and error ratio {DEFAULT[1]:g}, fixed in advance.",
+        f"OI uses L = {DEFAULT[0]:g} km and error ratio {DEFAULT[1]:g}, fixed in advance. The held-out",
+        "station's own reports are never used for it; OI spreads the other stations' innovations.",
         "",
         to_md(s1),
         "",
@@ -197,7 +203,7 @@ def main() -> int:
         "",
         to_md(s_station),
         "",
-        "## OI settings (day 1, heat index MAE by length scale L km and error ratio r)",
+        "## OI settings on the time-corrected background (day 1, heat index MAE by L km and ratio r)",
         "",
         to_md(grid[["model", "estimate", "hi_mae", "hi_bias"]]),
         "",

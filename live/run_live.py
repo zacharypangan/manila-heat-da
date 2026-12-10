@@ -3,7 +3,8 @@
 1. Take the latest archived forecast run (AIFS Single by default) from the
    stage 0 archive and interpolate it to the 1 km grid.
 2. Correct it with the background model trained on all past hot seasons
-   (time + place corrections), giving 1 km T, Td and heat index.
+   (time correction; the place term is off until it has better spatial
+   training data), giving 1 km T, Td and heat index.
 3. Fetch the latest METAR reports from NAIA (RPLL) and Sangley Point (RPLS)
    from aviationweather.gov, and run optimal interpolation at the latest
    synoptic hour: the analysis map.
@@ -57,12 +58,12 @@ def latest_run(archive: Path, product: str) -> xr.Dataset:
 
 def model_for(product: str, data: Path) -> BackgroundModel:
     name = {"aifs-single": "aifs-single", "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}[product]
-    cache = data / "models" / f"{name}.joblib"
+    cache = data / "models" / f"{name}_v2.joblib"
     if cache.exists():
         return joblib.load(cache)
     from evaluate import load  # analysis/evaluate.py
     df, _ = load(data)
-    m = BackgroundModel(use_place=True).fit(df[df.model == name])
+    m = BackgroundModel(use_place=False).fit(df[df.model == name])
     cache.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(m, cache)
     log.info("trained and cached %s", cache)
