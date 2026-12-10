@@ -32,15 +32,36 @@ def add_time_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _place_design(df: pd.DataFrame) -> np.ndarray:
+PLACE_MODES = {
+    # 12 free terms: land cover, elevation, distance to water, x time of day
+    "covariates": COVARIATES,
+    # 3 terms: one satellite surface-temperature anomaly slope, x time of day
+    "lst": ["lst_anom"],
+}
+# Fixed physical prior: daytime 2 m air temperature anomaly ~ 0.3 x surface
+# temperature anomaly (a typical urban value; a guess to test), zero at night.
+LST_PRIOR_SLOPE = 0.3
+
+
+def _place_design(df: pd.DataFrame, mode: str) -> np.ndarray:
     h = 2 * np.pi * df["hour"].to_numpy(float) / 24.0
     basis = [np.ones_like(h), np.sin(h), np.cos(h)]
-    cols = [df[c].to_numpy(float) * b for c in COVARIATES for b in basis]
+    cols = [df[c].to_numpy(float) * b for c in PLACE_MODES[mode] for b in basis]
     return np.column_stack(cols)
 
 
+def _lst_prior(df: pd.DataFrame, var: str) -> np.ndarray:
+    if var != "t2m":
+        return np.zeros(len(df))
+    day = df["hour"].isin([3, 6, 9]).to_numpy()  # 11:00-17:00 PHT
+    return LST_PRIOR_SLOPE * df["lst_anom"].to_numpy(float) * day
+
+
 class BackgroundModel:
-    def __init__(self, use_place: bool = False, alpha_per_sample: float = 1.0):
+    def __init__(self, use_place: bool | str = False, alpha_per_sample: float = 1.0):
+        # use_place: False, "covariates", "lst" (fitted slope) or "lst_prior" (fixed slope)
+        if use_place is True:
+            use_place = "covariates"
         self.use_place = use_place
         # Ridge penalty grows with the sample count: with only a handful of
         # stations, the place term must stay small or it extrapolates wildly
@@ -58,9 +79,9 @@ class BackgroundModel:
                                                 min_samples_leaf=40, l2_regularization=1.0, random_state=0)
             gbm.fit(d[TIME_FEATURES], err)
             self.time_models[var] = gbm
-            if self.use_place:
+            if self.use_place in PLACE_MODES:
                 resid = err - gbm.predict(d[TIME_FEATURES])
-                x = _place_design(d)
+                x = _place_design(d, self.use_place)
                 mu, sd = x.mean(0), x.std(0) + 1e-6
                 self.scale[var] = (mu, sd)
                 self.place_models[var] = Ridge(alpha=self.alpha_per_sample * len(x)).fit((x - mu) / sd, resid)
@@ -70,9 +91,11 @@ class BackgroundModel:
         out = df.copy()
         for var in VARS:
             corr = self.time_models[var].predict(df[TIME_FEATURES])
-            if self.use_place:
+            if self.use_place in PLACE_MODES:
                 mu, sd = self.scale[var]
-                corr = corr + self.place_models[var].predict((_place_design(df) - mu) / sd)
+                corr = corr + self.place_models[var].predict((_place_design(df, self.use_place) - mu) / sd)
+            elif self.use_place == "lst_prior":
+                corr = corr + _lst_prior(df, var)
             out[f"{var}_bg"] = df[var].to_numpy() + corr
         out["td2m_bg"] = np.minimum(out.td2m_bg, out.t2m_bg)
         out["hi_bg"] = heat_index_from_td(out.t2m_bg, out.td2m_bg)

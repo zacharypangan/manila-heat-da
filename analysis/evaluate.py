@@ -39,7 +39,7 @@ from score import load_forecasts, load_obs, to_md  # noqa: E402
 log = logging.getLogger("evaluate")
 L_GRID = [5.0, 10.0, 20.0, 40.0]
 RATIO_GRID = [0.25, 0.5, 1.0, 2.0]
-DEFAULT = (20.0, 0.5)  # chosen before seeing results
+DEFAULT = (20.0, 0.25)  # best in iteration 2 (L 20-40, r 0.25)
 
 
 def load(data: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -95,6 +95,36 @@ def oi_at_station(pred: pd.DataFrame, st: pd.DataFrame, h: str, grid: bool = Tru
     return out.reset_index().assign(station_id=h)
 
 
+THRESHOLDS = np.arange(36.0, 46.01, 0.25)
+
+
+def csi(o, f):
+    hits = (o & f).sum()
+    return hits / max(hits + (o & ~f).sum() + (~o & f).sum(), 1)
+
+
+def add_tuned_alerts(res: pd.DataFrame, cols: dict) -> pd.DataFrame:
+    """Danger alert threshold per (model, estimate) chosen to maximise CSI on the
+    other seasons' out-of-sample estimates, then applied to the held-out season."""
+    res = res.copy()
+    aft = res.valid_time.dt.hour == 6
+    for col in cols.values():
+        alert = pd.Series(False, index=res.index)
+        thr_used = pd.Series(np.nan, index=res.index)
+        for (model, s), g in res[aft].groupby(["model", "season"]):
+            other = res[aft & (res.model == model) & (res.season != s)].dropna(subset=[col, "hi_obs"])
+            if other.empty:
+                continue
+            o = other.hi_obs >= DANGER_C
+            best = max(THRESHOLDS, key=lambda t: csi(o, other[col] >= t))
+            idx = res.index[(res.model == model) & (res.season == s)]
+            alert.loc[idx] = res.loc[idx, col] >= best
+            thr_used.loc[idx] = best
+        res[f"{col}_alert"] = alert
+        res[f"{col}_thr"] = thr_used
+    return res
+
+
 def summarise(res: pd.DataFrame, cols: dict, keys: list[str]) -> pd.DataFrame:
     rows = []
     for k, g in res.groupby(keys):
@@ -102,12 +132,15 @@ def summarise(res: pd.DataFrame, cols: dict, keys: list[str]) -> pd.DataFrame:
         aft = g[g.valid_time.dt.hour == 6]
         for name, col in cols.items():
             e = (aft[col] - aft.hi_obs).dropna()
-            o = aft.loc[e.index, "hi_obs"] >= DANGER_C
-            f = aft.loc[e.index, col] >= DANGER_C
-            hits = int((o & f).sum())
-            rows.append(dict(zip(keys, k), estimate=name, n=len(e), hi_bias=e.mean(), hi_mae=e.abs().mean(),
-                             danger_pod=hits / max(int(o.sum()), 1),
-                             danger_far=int((~o & f).sum()) / max(int(f.sum()), 1)))
+            a = aft.loc[e.index]
+            o, f = a.hi_obs >= DANGER_C, a[col] >= DANGER_C
+            row = dict(zip(keys, k), estimate=name, n=len(e), hi_bias=e.mean(), hi_mae=e.abs().mean(),
+                       pod=(o & f).sum() / max(o.sum(), 1), far=(~o & f).sum() / max(f.sum(), 1), csi=csi(o, f))
+            if f"{col}_alert" in a:
+                ft = a[f"{col}_alert"].astype(bool)
+                row.update(tuned_thr=a[f"{col}_thr"].mean(), pod_tuned=(o & ft).sum() / max(o.sum(), 1),
+                           far_tuned=(~o & ft).sum() / max(ft.sum(), 1), csi_tuned=csi(o, ft))
+            rows.append(row)
     return pd.DataFrame(rows).round(2)
 
 
@@ -121,7 +154,9 @@ def main() -> int:
     df, st = load(args.data)
 
     # ---- Test 1: unobserved place (held-out season x held-out station) ----
+    modes = {"time": False, "lst": "lst", "lst_prior": "lst_prior", "cov": "covariates"}
     parts = []
+    keep = ["init_time", "lead_h", "valid_time"]
     for model, d in df.groupby("model"):
         for s in sorted(d[d.common].season.unique()):
             test = d[d.season == s]
@@ -129,28 +164,36 @@ def main() -> int:
                 train = d[(d.season != s) & (d.station_id != h)]
                 if train.empty:
                     continue
-                p_time = BackgroundModel(use_place=False).fit(train).predict(test)
-                p_full = BackgroundModel(use_place=True).fit(train).predict(test)
-                an = oi_at_station(p_time, st, h)  # OI on the time-only background (the live setup)
-                an_full = oi_at_station(p_full, st, h, grid=False)
-                if an.empty:
+                base = None
+                for name, mode in modes.items():
+                    p = BackgroundModel(use_place=mode).fit(train).predict(test)
+                    an = oi_at_station(p, st, h, grid=(name == "time"))
+                    if an.empty:
+                        break
+                    cur = p[p.station_id == h][keep + ["hi_bg"]].rename(columns={"hi_bg": f"hi_bg_{name}"})
+                    an_cols = {"hi_an": f"hi_an_{name}"}
+                    if name == "time":
+                        an_cols.update({c: c for c in an.columns if c.startswith("hi_an_L")})
+                        first = p[p.station_id == h][keep + ["t2m", "td2m", "hi_obs", "common", "day"]]
+                        cur = first.merge(cur, on=keep)
+                    cur = cur.merge(an[keep + list(an_cols)].rename(columns=an_cols), on=keep)
+                    base = cur if base is None else base.merge(cur, on=keep)
+                if base is None:
                     continue
-                an = an.merge(an_full[["init_time", "lead_h", "valid_time", "hi_an"]].rename(columns={"hi_an": "hi_an_place"}),
-                              on=["init_time", "lead_h", "valid_time"])
-                keep = ["init_time", "lead_h", "valid_time"]
-                base = p_full[p_full.station_id == h][keep + ["t2m", "td2m", "hi_obs", "hi_bg", "common", "day"]]
-                base = base.merge(p_time[p_time.station_id == h][keep + ["hi_bg"]].rename(columns={"hi_bg": "hi_time"}), on=keep)
                 base["hi_raw"] = heat_index_from_td(base.t2m, base.td2m)
-                an_cols = [c for c in an.columns if c.startswith("hi_an")]  # includes hi_an_place
-                parts.append(base.merge(an[keep + an_cols], on=keep).assign(model=model, season=s, station_id=h))
+                parts.append(base.assign(model=model, season=s, station_id=h))
             log.info("%s season %d done", model, s)
     res = pd.concat(parts, ignore_index=True)
     res = res[res.common]
-    cols = {"raw forecast": "hi_raw", "background, time correction": "hi_time",
-            "analysis: time correction + OI": "hi_an",
-            "background, time + place (shrunk)": "hi_bg", "analysis: time + place + OI": "hi_an_place"}
+    cols = {"raw forecast": "hi_raw",
+            "background: time": "hi_bg_time", "analysis: time + OI": "hi_an_time",
+            "background: time + LST fitted": "hi_bg_lst", "analysis: time + LST fitted + OI": "hi_an_lst",
+            "background: time + LST prior": "hi_bg_lst_prior", "analysis: time + LST prior + OI": "hi_an_lst_prior",
+            "background: time + land cover": "hi_bg_cov", "analysis: time + land cover + OI": "hi_an_cov"}
+    res = add_tuned_alerts(res, cols)
     s1 = summarise(res[res.day == 1], cols, ["model"])
-    s_station = summarise(res, cols, ["model", "station_id"])
+    s_station = summarise(res, {k: v for k, v in cols.items() if "analysis" in k or k == "raw forecast"},
+                          ["model", "station_id"])
     grid = summarise(res[res.day == 1], {c: c for c in res.columns if c.startswith("hi_an_L")}, ["model"])
     s1.to_csv(args.out / "unobserved_place.csv", index=False)
     s_station.to_csv(args.out / "unobserved_place_by_station.csv", index=False)
@@ -194,7 +237,10 @@ def main() -> int:
         "",
         "## Unobserved place: each station held out in turn (day 1)",
         "",
-        f"OI uses L = {DEFAULT[0]:g} km and error ratio {DEFAULT[1]:g}, fixed in advance. The held-out",
+        "pod/far/csi: Danger alerts at the fixed 42 C level; *_tuned: alert threshold chosen",
+        "to maximise CSI on the other seasons (tuned_thr = mean threshold used).",
+        "",
+        f"OI uses L = {DEFAULT[0]:g} km and error ratio {DEFAULT[1]:g} (tuned in iteration 2). The held-out",
         "station's own reports are never used for it; OI spreads the other stations' innovations.",
         "",
         to_md(s1),

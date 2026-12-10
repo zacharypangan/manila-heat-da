@@ -56,14 +56,14 @@ def latest_run(archive: Path, product: str) -> xr.Dataset:
     return ds
 
 
-def model_for(product: str, data: Path) -> BackgroundModel:
+def model_for(product: str, data: Path, place: str = "none") -> BackgroundModel:
     name = {"aifs-single": "aifs-single", "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}[product]
-    cache = data / "models" / f"{name}_v2.joblib"
+    cache = data / "models" / f"{name}_place-{place}_v3.joblib"
     if cache.exists():
         return joblib.load(cache)
     from evaluate import load  # analysis/evaluate.py
     df, _ = load(data)
-    m = BackgroundModel(use_place=False).fit(df[df.model == name])
+    m = BackgroundModel(use_place=False if place == "none" else place).fit(df[df.model == name])
     cache.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(m, cache)
     log.info("trained and cached %s", cache)
@@ -88,6 +88,8 @@ def main() -> int:
     ap.add_argument("--data", type=Path, default=Path("data"))
     ap.add_argument("--product", default="aifs-single", choices=["aifs-single", "ifs-0p25", "ifs-0p1"])
     ap.add_argument("--out", type=Path, default=Path("data/live"))
+    ap.add_argument("--place", default="none", choices=["none", "lst", "lst_prior", "covariates"],
+                    help="place correction for the background (see analysis/results)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     sys.path.insert(0, str(ROOT / "analysis"))
@@ -117,7 +119,7 @@ def main() -> int:
         f["p"] = np.arange(len(pts_lat))
         frames.append(f)
     df = add_time_features(pd.concat(frames, ignore_index=True))
-    model = model_for(args.product, args.data)
+    model = model_for(args.product, args.data, args.place)
     pred = model.predict(df)
 
     # Analysis at the latest valid time with live reports within 30 minutes.
@@ -160,7 +162,8 @@ def main() -> int:
                            "analysis_time": str(an_time) if an_time is not None else "none",
                            "note": "Experimental. Not an official warning. PAGASA issues heat advisories."})
     ds["land"] = (("latitude", "longitude"), (grid.water_frac.values < 0.5))
-    stem = f"heat_{args.product}_{fc.attrs['run']}"
+    made = pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%MZ")
+    stem = f"heat_{args.product}_{fc.attrs['run']}_made{made}"
     ds.to_netcdf(args.out / f"{stem}.nc")
     plot(ds, args.out / f"{stem}.png")
     log.info("wrote %s.nc and .png", args.out / stem)
