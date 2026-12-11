@@ -34,6 +34,16 @@ LABEL = {
     "fourcastnet": "FourCastNet v2",
     "aurora": "Aurora",
 }
+# ECMWF's own tracks (typhoon/ecmwf_tracks.py): ensemble means, and the
+# deterministic tracks from ECMWF's tracker as a check on ours.
+EXTRA = ["ifs_ens_mean", "aifs_ens_mean", "ifs_ecmwf", "aifs_ecmwf"]
+LABEL.update({
+    "ifs_ens_mean": "IFS ENS mean (51)",
+    "aifs_ens_mean": "AIFS ENS mean",
+    "ifs_ecmwf": "IFS, ECMWF tracker",
+    "aifs_ecmwf": "AIFS, ECMWF tracker",
+})
+ENS = ["ifs", "aifs", "ifs_ens_mean", "aifs_ens_mean"]
 LEADS = [24, 48, 72, 96, 120]
 log = logging.getLogger("score")
 
@@ -89,7 +99,7 @@ def verify(bt: pd.DataFrame, tracks: pd.DataFrame) -> pd.DataFrame:
             o = obs_at(bt, sid, t0 + pd.Timedelta(hours=lead))
             if o is None:
                 continue
-            for model in MODELS:
+            for model in MODELS + EXTRA:
                 if (sid, t0, model) not in have:
                     continue
                 row = dict(sid=sid, init=t0, model=model, lead=lead, obs_lat=o["lat"], obs_lon=o["lon"],
@@ -137,14 +147,13 @@ def boot_diff(a: pd.DataFrame, col: str, model: str, ref: str = "ifs", n: int = 
     return float(d.mean()), float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))
 
 
-def summarise(err: pd.DataFrame, out: Path) -> dict:
-    hom = homogeneous(err, MODELS)
-    res = {}
+def table(err: pd.DataFrame, models: list[str], leads: list[int]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    hom = homogeneous(err, models)
     rows = []
-    for lead in LEADS + [168, 240]:
+    for lead in leads:
         h = hom[hom.lead == lead]
         a = err[err.lead == lead]
-        for m in MODELS:
+        for m in models:
             hm, am = h[h.model == m], a[a.model == m]
             rows.append(dict(
                 lead=lead, model=m, n_hom=len(hm),
@@ -153,8 +162,38 @@ def summarise(err: pd.DataFrame, out: Path) -> dict:
                 vmax_bias=hm.dv_ms.mean(), vmax_mae=hm.dv_ms.abs().mean(),
                 kept_pct=100 * am.dpe_km.notna().mean() if len(am) else np.nan, n_all=len(am),
             ))
-    summ = pd.DataFrame(rows)
+    return pd.DataFrame(rows), hom
+
+
+def summarise(err: pd.DataFrame, out: Path) -> dict:
+    res = {}
+    summ, hom = table(err, MODELS, LEADS + [168, 240])
     summ.to_csv(out / "summary.csv", index=False, float_format="%.2f")
+    if err.model.isin(EXTRA).any():
+        ens, ens_hom = table(err, ENS, LEADS + [168])
+        ens.to_csv(out / "summary_ensembles.csv", index=False, float_format="%.2f")
+        res["ens"] = ens
+        for m in ("ifs_ens_mean", "aifs_ens_mean", "aifs"):
+            if m in ens_hom.model.values:
+                for lead in LEADS:
+                    h = ens_hom[ens_hom.lead == lead]
+                    d, lo, hi = boot_diff(h.assign(v=h.dpe_km), "v", m)
+                    res.setdefault("ens_skill", []).append(dict(lead=lead, model=m, metric="track error",
+                                                                diff_vs_ifs=d, ci_lo=lo, ci_hi=hi))
+        pd.DataFrame(res.get("ens_skill", [])).to_csv(out / "skill_ensembles_vs_ifs.csv", index=False, float_format="%.2f")
+        # Tracker check: our track vs ECMWF's own tracker on the same run.
+        chk = []
+        for ours, theirs in (("ifs", "ifs_ecmwf"), ("aifs", "aifs_ecmwf")):
+            p = err[err.model.isin([ours, theirs])].pivot_table(index=["sid", "init", "lead"], columns="model",
+                                                                    values=["fc_lat", "fc_lon", "fc_pmin"])
+            p = p.dropna()
+            if len(p):
+                sep = haversine(p["fc_lat"][ours], p["fc_lon"][ours], p["fc_lat"][theirs], p["fc_lon"][theirs])
+                chk.append(dict(model=ours, n=len(p), median_sep_km=float(np.median(sep)),
+                                p90_sep_km=float(np.percentile(sep, 90)),
+                                pmin_diff_hpa=float((p["fc_pmin"][ours] - p["fc_pmin"][theirs]).mean())))
+        res["tracker_check"] = pd.DataFrame(chk)
+        res["tracker_check"].to_csv(out / "tracker_check.csv", index=False, float_format="%.2f")
     sk = []
     for lead in LEADS:
         h = hom[hom.lead == lead]
@@ -211,6 +250,9 @@ def main() -> int:
         tracks = run_tracker(bt, args.data / "fields")
         tracks.to_parquet(tp, index=False)
     tracks = pd.read_parquet(tp)
+    ep = args.data / "ecmwf_tracks.parquet"
+    if ep.exists():
+        tracks = pd.concat([tracks, pd.read_parquet(ep).drop(columns="members")], ignore_index=True)
     err = verify(bt, tracks)
     err.to_csv(args.out / "errors.csv.gz", index=False, float_format="%.2f")
     res = summarise(err, args.out)
@@ -224,6 +266,11 @@ def main() -> int:
     log.info("summary:\n%s", res["summary"].round(1).to_string(index=False))
     log.info("vs IFS:\n%s", res["skill"].round(1).to_string(index=False))
     log.info("per storm, 72 h track error:\n%s", per.to_string())
+    for k in ("ens", "tracker_check"):
+        if k in res:
+            log.info("%s:\n%s", k, res[k].round(1).to_string(index=False))
+    if "ens_skill" in res:
+        log.info("ensembles vs IFS:\n%s", pd.DataFrame(res["ens_skill"]).round(1).to_string(index=False))
     return 0
 
 
