@@ -49,7 +49,7 @@ MODEL = "ifs-ens-mean"
 OI_L, RATIO = 20.0, 0.25   # current OI (iteration 2)
 LOC_L = 50.0               # ensemble localisation length (stations are 5-15 km apart)
 TAU_H = 12.0               # live map's cycling decay
-LAMS = [1.0, 2.0, 4.0, 8.0, 16.0]
+LAMS = [1.0, 4.0, 16.0, 32.0, 64.0]  # spread is ~1/3 of the error, so big inflation is expected
 VARS = ["t2m", "td2m"]
 CASE = ["init_time", "lead_h", "valid_time"]
 
@@ -142,10 +142,17 @@ def analyse_held_out(pred, cube, index, st, h, sig2):
     return out.reset_index().assign(station_id=h)
 
 
-def pick_per_season(res: pd.DataFrame, family: str) -> pd.Series:
-    """For each season, the family's setting with the lowest day-1 14:00 MAE on the other seasons."""
-    cols = [c for c in res.columns if c.startswith(f"hi_{family}_")]
-    aft = res[(res.valid_time.dt.hour == 6) & (res.day == 1)]
+def setting_cols(res: pd.DataFrame, family: str) -> list[str]:
+    return [c for c in res.columns if c.startswith(f"hi_{family}_l") and not c.endswith(("_alert", "_thr"))]
+
+
+def pick_per_season(res: pd.DataFrame, family: str, day: int | None = 1) -> pd.Series:
+    """For each season, the family's setting with the lowest 14:00 MAE (on `day`,
+    or all days if None) on the other seasons."""
+    cols = setting_cols(res, family)
+    aft = res[res.valid_time.dt.hour == 6]
+    if day is not None:
+        aft = aft[aft.day == day]
     mae = pd.DataFrame({c: (aft[c] - aft.hi_obs).abs().groupby(aft.season).mean() for c in cols})
     pick = {}
     for s in mae.index:
@@ -213,7 +220,7 @@ def main() -> int:
     t1 = summarise(res[res.day == 1], cols, ["model"]).rename(columns={"model": "background"})
     t1_st = summarise(res[res.day == 1], {k: v for k, v in cols.items() if k != "background"},
                       ["model", "station_id"]).rename(columns={"model": "background"})
-    grid_cols = {c: c for c in res.columns if c.startswith("hi_enkf_") or c.startswith("hi_hybrid_")}
+    grid_cols = {c: c for c in setting_cols(res, "enkf") + setting_cols(res, "hybrid")}
     grid = summarise(res[res.day == 1], grid_cols, ["model"])[["model", "estimate", "hi_mae", "hi_bias"]]
     grid = grid.rename(columns={"model": "background"})
     pick_tab = pd.DataFrame([dict(background=bg, family=fam, **{str(s): c.replace("hi_", "") for s, c in p.items()})
@@ -307,12 +314,14 @@ def main() -> int:
         g = g.copy()
         g["day"] = np.ceil(g.lead_h / 24).astype(int)
         for fam in ["enkf", "hybrid"]:
-            g = apply_pick(g, pick_per_season(g, fam), f"hi_{fam}")
+            # with the analysis at 14:00 on day 0, the first afternoon forecast is day 2: pick on all days
+            g = apply_pick(g, pick_per_season(g, fam, day=None), f"hi_{fam}")
         g["model"] = f"analysis at lead {a} h"
         c2 = {"no cycling": "hi_bg", "live rule (decay 12 h)": "hi_live", "fitted weight per lead": "hi_fitted",
               "EnKF time covariance": "hi_enkf", "hybrid": "hi_hybrid"}
         rows2.append(summarise(g, c2, ["model", "day"]))
     s_cyc = pd.concat(rows2, ignore_index=True)
+    s_cyc = s_cyc[s_cyc.n > 0]  # analysis at 14:00 day 0 leaves no day-1 afternoon to forecast
     s_cyc.to_csv(args.out / "enkf_cycling.csv", index=False)
 
     md = [

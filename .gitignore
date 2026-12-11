@@ -9,3 +9,4 @@ background/results/*.csv
 background/results/bias_results.md
 analysis/results/*.csv
 analysis/results/evaluation.md
+analysis/results/enkf_evaluation.md
