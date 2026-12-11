@@ -23,8 +23,9 @@ later runs go under `data/ecmwf/ph/`.
 | 2 | Background: bias correction (step 1), 1 km place covariates (step 2) | `background/`, `heatda/` | `background/run_bias.sh` |
 | 3 | Analysis: optimal interpolation of station innovations, plus cycling | `analysis/`, `heatda/model.py` | `analysis/run_eval.sh` |
 | 4 | Live maps: latest run + live METARs from NAIA and Sangley Point | `live/` | `live/run_live.sh` |
+| T | Typhoon scorecard: AI models (AIFS, GraphCast, Pangu, FourCastNet, Aurora) vs IFS on 2026 storms in PAR | `typhoon/` | `typhoon/run_scorecard.sh` |
 
-Results so far: `scorecard/results/README.md`, `background/results/README.md`.
+Results so far: `scorecard/results/README.md`, `background/results/README.md`, `typhoon/results/README.md`.
 Under Slurm, submit from the repo root (`sbatch -p cpu -D . script.sh`).
 
 ## Set up the archive job (Linux server)
@@ -61,6 +62,8 @@ Downloads use the AWS mirror by default (the ECMWF portal served only
 `google`, `azure`) in the cron line to switch. Overlapping runs are skipped.
 
 ## Data and licences
+
+- Typhoon scorecard: IBTrACS (NOAA NCEI), NOAA/CIRA AI reforecast archive (s3://noaa-oar-mlwp-data), NOAA CMORPH.
 
 - ECMWF open data: CC BY 4.0, (c) ECMWF.
 - PAGASA heat index products: public web pages, saved for verification only.
