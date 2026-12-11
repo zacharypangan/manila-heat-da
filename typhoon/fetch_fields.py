@@ -13,6 +13,8 @@ Sources (all anonymous, open):
                    s3://noaa-oar-mlwp-data (NOAA/CIRA AI reforecast archive,
                    all initialised from IFS analyses), netCDF read by range
 
+Environment: TYPHOON_MAX_LEAD (h, default 240), TYPHOON_RAIN=0 to skip rain.
+
 Usage:
     python typhoon/fetch_fields.py --inits inits.txt --out data/typhoon/fields \
         --models ifs aifs graphcast pangu fourcastnet aurora --workers 6
@@ -25,7 +27,7 @@ import json
 import logging
 import os
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -36,6 +38,8 @@ import xarray as xr
 LAT = (0.0, 45.0)
 LON = (100.0, 170.0)
 STEPS = list(range(0, 241, 6))
+MAX_LEAD = int(os.environ.get("TYPHOON_MAX_LEAD", "240"))
+RAIN = os.environ.get("TYPHOON_RAIN", "1") == "1"  # 0: skip precipitation (saves ~25% of the download)
 
 ECMWF = "https://ecmwf-forecasts.s3.amazonaws.com"
 ECMWF_DIR = {"ifs": "ifs/0p25/oper", "aifs": "aifs-single/0p25/oper"}
@@ -80,8 +84,10 @@ def fetch_ecmwf(model: str, init: pd.Timestamp) -> xr.Dataset | None:
     d, h = init.strftime("%Y%m%d"), init.strftime("%H")
     base = f"{ECMWF}/{d}/{h}z/{ECMWF_DIR[model]}/{d}{h}0000"
     fields: dict[str, list] = {"msl": [], "10u": [], "10v": [], "tp": []}
+    if not RAIN:
+        fields.pop("tp")
     times = []
-    for step in STEPS:
+    for step in [s for s in STEPS if s <= MAX_LEAD]:
         r = _get(f"{base}-{step}h-oper-fc.index")
         if r.status_code == 404:
             if step == 0:
@@ -119,8 +125,7 @@ def fetch_ecmwf(model: str, init: pd.Timestamp) -> xr.Dataset | None:
             "msl": (("time", "latitude", "longitude"), np.array(fields["msl"]) / 100.0),
             "u10": (("time", "latitude", "longitude"), np.array(fields["10u"])),
             "v10": (("time", "latitude", "longitude"), np.array(fields["10v"])),
-            "tp": (("time", "latitude", "longitude"), np.array(fields["tp"])),
-        },
+        } | ({"tp": (("time", "latitude", "longitude"), np.array(fields["tp"]))} if RAIN else {}),
         coords={"time": times, "latitude": lat, "longitude": lon},
     )
     return ds
@@ -136,8 +141,9 @@ def fetch_mlwp(model: str, init: pd.Timestamp) -> xr.Dataset | None:
         return None
     with fs.open(key, block_size=2**22, cache_type="readahead") as f:
         src = xr.open_dataset(f, engine="h5netcdf")
+        src = src.sel(time=src.time <= src.time[0] + np.timedelta64(MAX_LEAD, "h"))
         out = {}
-        for v in ("msl", "u10", "v10", "apcp"):
+        for v in ("msl", "u10", "v10") + (("apcp",) if RAIN else ()):
             if v in src:
                 out[v] = _cut(src[v]).load()
     ds = xr.Dataset(out)
@@ -150,7 +156,7 @@ def fetch_mlwp(model: str, init: pd.Timestamp) -> xr.Dataset | None:
             a = a * 1000.0
         ds["tp"] = a.cumsum("time")
         ds = ds.drop_vars("apcp")
-    else:
+    elif RAIN:
         ds["tp"] = xr.full_like(ds["msl"], np.nan)
     return ds
 
@@ -176,14 +182,14 @@ def main() -> int:
     ap.add_argument("--inits", type=Path, required=True, help="text file, one YYYYmmddHH per line")
     ap.add_argument("--out", type=Path, default=Path("data/typhoon/fields"))
     ap.add_argument("--models", nargs="+", default=MODELS, choices=MODELS)
-    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--workers", type=int, default=6, help="parallel processes")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     inits = [pd.Timestamp(line.strip()[:8] + "T" + line.strip()[8:10]) for line in args.inits.read_text().split() if line.strip()]
     jobs = [(m, t) for t in inits for m in args.models]
     log.info("%d inits x %d models = %d jobs", len(inits), len(args.models), len(jobs))
     fails = 0
-    with ThreadPoolExecutor(args.workers) as ex:
+    with ProcessPoolExecutor(args.workers) as ex:
         futs = {ex.submit(fetch_one, m, t, args.out): (m, t) for m, t in jobs}
         for f in as_completed(futs):
             m, t = futs[f]
