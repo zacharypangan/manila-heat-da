@@ -1,10 +1,12 @@
 """Stage 4: live heat index analysis and day 1-3 forecast maps for Metro Manila.
 
-1. Take the latest archived forecast run (AIFS Single by default) from the
-   stage 0 archive and interpolate it to the 1 km grid.
+1. Take the latest archived forecast run from the stage 0 archive and
+   interpolate it to the 1 km grid. Default: IFS ENS mean of 51 members, the
+   best background in iteration 3; AIFS Single is the fallback.
 2. Correct it with the background model trained on all past hot seasons
-   (time correction; the place term is off until it has better spatial
-   training data), giving 1 km T, Td and heat index.
+   (time correction, plus the land-cover place term for IFS ENS, held inside
+   the range seen at the stations so it never extrapolates), giving 1 km T,
+   Td and heat index.
 3. Fetch the latest METAR reports from NAIA (RPLL) and Sangley Point (RPLS)
    from aviationweather.gov, and run optimal interpolation at the latest
    synoptic hour: the analysis map.
@@ -42,22 +44,42 @@ METAR_URL = "https://aviationweather.gov/api/data/metar"
 LIVE_STATIONS = {"RPLL": (14.5086, 121.0196), "RPLS": (14.4947, 120.9114)}
 OI = dict(length_km=20.0, ratio=0.25)  # L 20-40 km, r 0.25 best in held-out tests (Dec 2026)
 CYCLE_TAU_H = 12.0  # increment weight exp(-lead / tau); revisit after evaluation
+# Danger alert line tuned for CSI on held-out seasons (iteration 3, Dec 2026):
+# IFS ENS mean + land cover + OI alerts best at ~40.75 C, below PAGASA's 42 C,
+# because the analysis still runs slightly cool on the hottest afternoons.
+ALERT_C = {"ifs-ens": 40.75}
+MODEL_NAME = {"aifs-single": "aifs-single", "ifs-ens": "ifs-ens-mean",
+              "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}
 
 
 def latest_run(archive: Path, product: str) -> xr.Dataset:
+    """Latest archived run; for an ensemble, the member mean (members kept in .attrs)."""
     files = sorted((archive / product).rglob("*.nc"))
     if not files:
         raise FileNotFoundError(f"no archived runs under {archive / product}")
     stamp = max(f.name.split("_")[1][:10] for f in files)
     parts = [xr.open_dataset(f) for f in files if f.name.split("_")[1][:10] == stamp]
-    ds = xr.merge([p[[v for v in ("t2m", "d2m") if v in p]] for p in parts], compat="override")
-    log.info("using %s run %s", product, stamp)
+    parts = [p[[v for v in ("t2m", "d2m") if v in p]] for p in parts]
+    if any("number" in p.dims for p in parts):
+        # control (number 0, scalar) and perturbed members are separate files
+        fixed = [p.expand_dims("number") if "number" not in p.dims and "number" in p.coords else p for p in parts]
+        members = xr.merge([xr.concat([p[v] for p in fixed if v in p], "number") for v in ("t2m", "d2m")],
+                           compat="override")
+        n = members.sizes["number"]
+        if n < 40:
+            raise ValueError(f"{product} {stamp}: only {n} members archived")
+        ds = members.mean("number")
+        ds.attrs["members"] = n
+        log.info("using %s run %s, mean of %d members", product, stamp, n)
+    else:
+        ds = xr.merge(parts, compat="override")
+        log.info("using %s run %s", product, stamp)
     ds.attrs["run"] = stamp
     return ds
 
 
 def model_for(product: str, data: Path, place: str = "none") -> BackgroundModel:
-    name = {"aifs-single": "aifs-single", "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}[product]
+    name = MODEL_NAME[product]
     cache = data / "models" / f"{name}_place-{place}_v3.joblib"
     if cache.exists():
         return joblib.load(cache)
@@ -86,7 +108,7 @@ def fetch_metars() -> pd.DataFrame:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, default=Path("data"))
-    ap.add_argument("--product", default="aifs-single", choices=["aifs-single", "ifs-0p25", "ifs-0p1"])
+    ap.add_argument("--product", default="ifs-ens", choices=list(MODEL_NAME))
     ap.add_argument("--out", type=Path, default=Path("data/live"))
     ap.add_argument("--place", default="none", choices=["none", "lst", "lst_prior", "covariates"],
                     help="place correction for the background (see analysis/results)")
@@ -120,7 +142,7 @@ def main() -> int:
         frames.append(f)
     df = add_time_features(pd.concat(frames, ignore_index=True))
     model = model_for(args.product, args.data, args.place)
-    pred = model.predict(df)
+    pred = model.predict(df, clip=True)
 
     # Analysis at the latest valid time with live reports within 30 minutes.
     metars = fetch_metars()
@@ -158,7 +180,8 @@ def main() -> int:
     ds = xr.Dataset({k: (("valid_time", "latitude", "longitude"), v) for k, v in out.items()},
                     coords={"valid_time": pd.DatetimeIndex(times).tz_convert(None),
                             "latitude": grid.latitude.values, "longitude": grid.longitude.values},
-                    attrs={"run": fc.attrs["run"], "product": args.product,
+                    attrs={"run": fc.attrs["run"], "product": args.product, "place": args.place,
+                           "alert_c": ALERT_C.get(args.product, 42.0),
                            "analysis_time": str(an_time) if an_time is not None else "none",
                            "note": "Experimental. Not an official warning. PAGASA issues heat advisories."})
     ds["land"] = (("latitude", "longitude"), (grid.water_frac.values < 0.5))
@@ -185,11 +208,17 @@ def plot(ds: xr.Dataset, path: Path) -> None:
         im = ax.pcolormesh(ds.longitude, ds.latitude, field, cmap="YlOrRd", vmin=27, vmax=52)
         cs = ax.contour(ds.longitude, ds.latitude, field, levels=levels, colors="k", linewidths=0.8)
         ax.clabel(cs, fmt="%d", fontsize=7)
+        if ds.attrs["alert_c"] < 42.0 and np.nanmax(field) >= ds.attrs["alert_c"]:
+            ax.contour(ds.longitude, ds.latitude, field, levels=[ds.attrs["alert_c"]],
+                       colors="purple", linewidths=1.2, linestyles="--")
         for name, (la, lo) in LIVE_STATIONS.items():
             ax.plot(lo, la, "k^", ms=5)
         ax.set_title(title, fontsize=10)
         ax.set_aspect(1 / np.cos(np.deg2rad(14.6)))
-    fig.colorbar(im, ax=axes, label="Heat index (C); lines at PAGASA levels 27/33/42/52", shrink=0.8)
+    label = "Heat index (C); lines at PAGASA levels 27/33/42/52"
+    if ds.attrs["alert_c"] < 42.0:
+        label += f"; purple dashed = likely Danger (tuned {ds.attrs['alert_c']:g} C)"
+    fig.colorbar(im, ax=axes, label=label, shrink=0.8)
     fig.suptitle(f"Experimental Metro Manila heat index, {ds.attrs['product']} run {ds.attrs['run']} (not an official warning)",
                  fontsize=10)
     fig.savefig(path, dpi=120)

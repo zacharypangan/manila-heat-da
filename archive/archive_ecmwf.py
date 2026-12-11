@@ -52,6 +52,10 @@ PRODUCTS = [
          steps=list(range(0, 73, 6)), types=["fc"], params=SFC_PARAMS),
     dict(name="aifs-ens", model="aifs-ens", resol="0p25", runs=[0],
          steps=list(range(0, 73, 6)), types=["cf", "pf"], params=ENS_PARAMS),
+    # IFS ENS 51 members (control + 50): the live map's background (ensemble
+    # mean, best in iteration 3) and the ensemble for EnKF-style assimilation.
+    dict(name="ifs-ens", model="ifs", resol="0p25", runs=[0],
+         steps=list(range(0, 73, 6)), types=["cf", "pf"], params=ENS_PARAMS),
 ]
 
 log = logging.getLogger("archive_ecmwf")

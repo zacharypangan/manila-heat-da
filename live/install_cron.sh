@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install (or update) the live-map cron entry. Safe to run more than once.
-# Runs every 3 hours; run_live_season.sh exits at once outside February-June.
+# Runs every 3 hours, all year (see run_live_season.sh).
 set -euo pipefail
 SCRIPT="$(cd "$(dirname "$0")" && pwd)/run_live_season.sh"
 chmod +x "${SCRIPT}"

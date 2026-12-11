@@ -70,8 +70,11 @@ class BackgroundModel:
         self.time_models: dict = {}
         self.place_models: dict = {}
         self.scale: dict = {}
+        self.ranges: dict = {}
 
     def fit(self, df: pd.DataFrame) -> "BackgroundModel":
+        if self.use_place in PLACE_MODES:
+            self.ranges = {c: (float(df[c].min()), float(df[c].max())) for c in PLACE_MODES[self.use_place]}
         for var in VARS:
             d = df.dropna(subset=[var, f"{var}_obs"])
             err = (d[f"{var}_obs"] - d[var]).to_numpy()
@@ -87,8 +90,15 @@ class BackgroundModel:
                 self.place_models[var] = Ridge(alpha=self.alpha_per_sample * len(x)).fit((x - mu) / sd, resid)
         return self
 
-    def predict(self, df: pd.DataFrame) -> pd.DataFrame:
+    def predict(self, df: pd.DataFrame, clip: bool = False) -> pd.DataFrame:
+        """clip=True holds the place covariates inside the range seen at the
+        training stations, so the map never extrapolates the place term (used
+        live; the held-out-station tests run without it)."""
         out = df.copy()
+        if clip and self.use_place in PLACE_MODES:
+            df = df.copy()
+            for c, (lo, hi) in getattr(self, "ranges", {}).items():
+                df[c] = df[c].clip(lo, hi)
         for var in VARS:
             corr = self.time_models[var].predict(df[TIME_FEATURES])
             if self.use_place in PLACE_MODES:
