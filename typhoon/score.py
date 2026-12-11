@@ -195,13 +195,16 @@ def summarise(err: pd.DataFrame, out: Path) -> dict:
         res["tracker_check"] = pd.DataFrame(chk)
         res["tracker_check"].to_csv(out / "tracker_check.csv", index=False, float_format="%.2f")
     sk = []
-    for lead in LEADS:
-        h = hom[hom.lead == lead]
-        for m in MODELS[1:]:
+    for m in MODELS[1:]:
+        pair = homogeneous(err, ["ifs", m])  # each model vs IFS on every case both have
+        for lead in LEADS:
+            h = pair[pair.lead == lead]
             for col in ("dpe_km", "dp_hpa"):
                 x = h.assign(v=h[col].abs()) if col == "dp_hpa" else h.assign(v=h[col])
                 d, lo, hi = boot_diff(x, "v", m)
+                ifs_mean = x[x.model == "ifs"].v.mean()
                 sk.append(dict(lead=lead, model=m, metric="track error" if col == "dpe_km" else "|pressure error|",
+                               n=int((x.model == m).sum()), ifs=ifs_mean, model_value=ifs_mean + d,
                                diff_vs_ifs=d, ci_lo=lo, ci_hi=hi))
     skill = pd.DataFrame(sk)
     skill.to_csv(out / "skill_vs_ifs.csv", index=False, float_format="%.2f")

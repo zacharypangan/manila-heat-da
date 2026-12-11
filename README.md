@@ -25,7 +25,7 @@ later runs go under `data/ecmwf/ph/`.
 | 4 | Live maps: latest run + live METARs from NAIA and Sangley Point | `live/` | `live/run_live.sh` |
 | T | Typhoon scorecard: AI models (AIFS, GraphCast, Pangu, FourCastNet, Aurora) vs IFS on 2026 storms in PAR | `typhoon/` | `typhoon/run_scorecard.sh` |
 
-Results so far: `scorecard/results/README.md`, `background/results/README.md`.
+Results so far: `scorecard/results/README.md`, `background/results/README.md`, `typhoon/results/README.md`.
 Under Slurm, submit from the repo root (`sbatch -p cpu -D . script.sh`).
 
 ## Set up the archive job (Linux server)

@@ -102,9 +102,24 @@ def decode(blob: bytes) -> list[dict]:
     return out
 
 
+def _get(url: str, tries: int = 5) -> requests.Response:
+    import time
+
+    for i in range(tries):
+        try:
+            r = requests.get(url, timeout=300)
+            if r.status_code == 200:
+                return r
+            log.warning("%s -> HTTP %s", url, r.status_code)
+        except requests.RequestException as e:
+            log.warning("%s -> %s", url, e)
+        time.sleep(5 * (i + 1))
+    raise RuntimeError(f"giving up on {url}")
+
+
 def tf_url(model: str, t0: pd.Timestamp) -> str | None:
     prefix = f"{t0:%Y%m%d}/{t0:%H}z/{SOURCES[model]}/"
-    r = requests.get(f"{BASE}/?list-type=2&prefix={prefix}", timeout=60)
+    r = _get(f"{BASE}/?list-type=2&prefix={prefix}")
     keys = [k for k in re.findall(r"<Key>([^<]+)</Key>", r.text) if k.endswith("-tf.bufr")]
     return f"{BASE}/{keys[0]}" if keys else None
 
@@ -153,7 +168,7 @@ def main() -> int:
                 if url is None:
                     log.info("%s %s: no track file", model, t0)
                     continue
-                f.write_bytes(requests.get(url, timeout=300).content)
+                f.write_bytes(_get(url).content)
             for st in decode(f.read_bytes()):
                 # Match ECMWF's storm to a best-track storm by the t0 position.
                 la, lo = (st["obs_lat"], st["obs_lon"]) if np.isfinite(st["obs_lat"]) else (np.nanmean(st["lat"][0]), np.nanmean(st["lon"][0]))
