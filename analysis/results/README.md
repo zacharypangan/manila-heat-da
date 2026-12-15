@@ -62,3 +62,26 @@ the clear win.** Held-out station, day 1, 14:00 PHT, 722 cases per row.
 Live default stays AIFS + time correction + OI (no place layer). The best
 model for Danger days is IFS ENS mean + land cover + OI with a ~40.75 C alert
 threshold; switching live to it is the next step to try.
+
+## Stage 5: ensemble (EnKF-style) assimilation vs OI (Slurm job 223, Dec 2026)
+
+`heatda/enkf.py`, `analysis/evaluate_enkf.py`. IFS ENS mean background, 2024-2026 hot
+seasons, each station held out in turn, settings picked on the other seasons.
+
+| background | estimate | day-1 14:00 HI MAE | bias | POD / FAR at 42 C | CSI, tuned threshold |
+|---|---|---|---|---|---|
+| land cover | background only | 1.65 | -0.96 | 0.32 / 0.16 | 0.51 |
+| land cover | OI (current) | 1.40 | -0.71 | 0.48 / 0.16 | 0.55 |
+| land cover | EnKF (51 members) | 1.40 | -0.59 | 0.53 / 0.22 | 0.51 |
+| land cover | hybrid EnKF + OI | 1.39 | -0.61 | 0.53 / 0.21 | 0.52 |
+
+- The ensemble does not beat OI yet. It moves more heat to unobserved places (less cool
+  bias, more hits) but also raises more false alarms. At NAIA OI stays slightly better (1.17 vs 1.20).
+- The 2 m ensemble is badly under-spread: T spread 0.54 C against a background error of
+  1.57 C at 14:00, so the tests always pick inflation 16-64. With 3 stations 5-15 km apart
+  and 0.25 deg members, the ensemble's spatial patterns add little over exp(-r/20 km).
+- Cycling at known stations: weights fitted per lead on past seasons are best (day-2 MAE
+  1.43 vs 1.48 for the old 12 h decay, 1.49 EnKF time covariance). The live map now uses them.
+- When the ensemble could earn its place: calibrated spread (e.g. inflation fitted to
+  innovations, or AIFS ENS), more observations (PAGASA AWS, citizen stations), or a
+  1 km ensemble from perturbing the background model.
