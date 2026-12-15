@@ -86,6 +86,40 @@ Maximum 10 m wind bias (m/s, - = too weak):
   deg grid are not comparable to 1-minute best-track winds, so read wind
   biases as relative between models.
 
+## Rain (24 h totals within 500 km of the storm, vs NOAA CMORPH)
+
+Only IFS, AIFS and GraphCast forecast rain. CMORPH daily data on NCEI stops at
+July 2026 (as of 16 Dec), so this covers the January-July storms only (NOKAEN,
+PENHA, HAGUPIT, JANGMI, MEKKHALA, HIGOS, early BAVI): 38 day-1 cases down to 19
+on day 5, 00 UTC starts. Rerun `rain.py` when NCEI posts August-November.
+
+| Day | Model | MAE (mm) | Mean ratio | CSI >=50 mm | CSI >=100 mm |
+|---|---|---|---|---|---|
+| 1 | aifs | 11.8 | 0.94 | 0.57 | 0.46 |
+| 1 | graphcast | 14.0 | 0.74 | 0.45 | 0.26 |
+| 1 | ifs | 13.4 | 0.94 | 0.52 | 0.42 |
+| 2 | aifs | 13.0 | 0.93 | 0.56 | 0.44 |
+| 2 | graphcast | 13.6 | 0.89 | 0.54 | 0.42 |
+| 2 | ifs | 15.8 | 0.93 | 0.46 | 0.39 |
+| 3 | aifs | 13.9 | 0.94 | 0.55 | 0.44 |
+| 3 | graphcast | 14.0 | 0.90 | 0.54 | 0.44 |
+| 3 | ifs | 18.6 | 0.94 | 0.39 | 0.34 |
+| 4 | aifs | 16.1 | 0.92 | 0.48 | 0.43 |
+| 4 | graphcast | 15.9 | 0.87 | 0.47 | 0.40 |
+| 4 | ifs | 19.8 | 0.85 | 0.35 | 0.33 |
+| 5 | aifs | 18.2 | 0.92 | 0.43 | 0.37 |
+| 5 | graphcast | 18.8 | 0.88 | 0.39 | 0.34 |
+| 5 | ifs | 21.8 | 0.85 | 0.35 | 0.32 |
+
+- AIFS has the smallest error and the best heavy-rain hit score (CSI) on
+  days 1-3; by days 4-5 AIFS and GraphCast are about level.
+- GraphCast is too dry on day 1 (mean 0.74 of observed, and it forecasts
+  100 mm days a third as often as they happen), then catches up.
+- IFS's error grows fastest: from day 2 it has the largest MAE and the lowest
+  CSI at 50 mm.
+- 7 storms, mostly over sea, and satellite rain itself has large errors in
+  heavy rain: treat this as a first look.
+
 ## Files
 
 - `summary.csv`: all-model homogeneous scores by lead (track, along/cross
@@ -96,8 +130,7 @@ Maximum 10 m wind bias (m/s, - = too weak):
   ensemble means (ECMWF's published tracks).
 - `per_storm_72h_track_km.csv`, `errors.csv.gz` (every case), `tracker_check.csv`,
   `track_intensity.png`.
-- Rain (IFS, AIFS, GraphCast vs NOAA CMORPH) comes from the server run, since
-  CMORPH is only reachable there.
+- `rain_summary.csv`: rain scores (server run, see below).
 
 ## Reproduce
 
