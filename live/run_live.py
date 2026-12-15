@@ -43,7 +43,10 @@ log = logging.getLogger("run_live")
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 LIVE_STATIONS = {"RPLL": (14.5086, 121.0196), "RPLS": (14.4947, 120.9114)}
 OI = dict(length_km=20.0, ratio=0.25)  # L 20-40 km, r 0.25 best in held-out tests (Dec 2026)
-CYCLE_TAU_H = 12.0  # increment weight exp(-lead / tau); revisit after evaluation
+CYCLE_TAU_H = 12.0  # fallback decay exp(-gap / tau) if no fitted weights
+# Since Dec 2026 the increment is carried forward with weights fitted on past
+# seasons (best cycling rule in the stage 5 test: day-2 MAE 1.43 vs 1.48).
+CYCLE_GAPS = list(range(0, 73, 6))
 # Danger alert line tuned for CSI on held-out seasons (iteration 3, Dec 2026):
 # IFS ENS mean + land cover + OI alerts best at ~40.75 C, below PAGASA's 42 C,
 # because the analysis still runs slightly cool on the hottest afternoons.
@@ -90,6 +93,42 @@ def model_for(product: str, data: Path, place: str = "none") -> BackgroundModel:
     joblib.dump(m, cache)
     log.info("trained and cached %s", cache)
     return m
+
+
+def cycle_factors(product: str, data: Path) -> dict:
+    """Share of the analysis increment kept `gap` hours later, per variable.
+
+    Fitted on past seasons at the stations: for analysis leads a = 0..24 h and
+    later leads t, regress the background error at t on the innovation at a,
+    per gap t - a; then divide by the gap-0 weight so the factor is 1 at the
+    analysis time. Clipped to [0, 1]. Cached as JSON.
+    """
+    import json
+    name = MODEL_NAME[product]
+    cache = data / "models" / f"{name}_cycle_v1.json"
+    if cache.exists():
+        return {k: {int(g): w for g, w in v.items()} for k, v in json.loads(cache.read_text()).items()}
+    from evaluate import load  # analysis/evaluate.py
+    df, _ = load(data)
+    d = df[df.model == name]
+    p = BackgroundModel(use_place=False).fit(d).predict(d)
+    for v in ("t2m", "td2m"):
+        p[f"{v}_err"] = p[f"{v}_obs"] - p[f"{v}_bg"]
+    out = {}
+    for v in ("t2m", "td2m"):
+        pairs = []
+        for a in (0, 6, 12, 18, 24):
+            d0 = p[p.lead_h == a][["init_time", "station_id", f"{v}_err"]].rename(columns={f"{v}_err": "d0"})
+            q = p[p.lead_h >= a].merge(d0, on=["init_time", "station_id"])
+            pairs.append(q.assign(gap=q.lead_h - a)[["gap", f"{v}_err", "d0"]])
+        q = pd.concat(pairs).dropna()
+        w = q.groupby("gap").apply(lambda x: (x[f"{v}_err"] * x.d0).sum() / max((x.d0 ** 2).sum(), 1e-9))
+        w0 = max(float(w.get(0, 1.0)), 1e-6)
+        out[v] = {int(g): float(np.clip(w.get(g, 0.0) / w0, 0, 1)) for g in CYCLE_GAPS}
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(out, indent=1))
+    log.info("fitted cycling factors %s", {k: [round(x, 2) for x in v.values()] for k, v in out.items()})
+    return out
 
 
 def fetch_metars() -> pd.DataFrame:
@@ -164,16 +203,26 @@ def main() -> int:
                  np.round(d_t, 2), np.round(d_td, 2))
         break
 
+    try:
+        factors = cycle_factors(args.product, args.data)
+    except Exception as exc:  # keep the map going with the old rule
+        log.warning("no fitted cycling factors (%s); using exp decay", exc)
+        factors = None
     times = sorted(pred.valid_time.unique())
     shape = (len(times),) + lat2d.shape
     out = {k: np.full(shape, np.nan, "float32") for k in ["hi_background", "hi_forecast", "t2m", "td2m"]}
     for i, vt in enumerate(times):
         g = pred[(pred.valid_time == vt) & (pred.p < n_grid)].sort_values("p")
-        weight = 0.0
+        w_t = w_td = 0.0
         if an_time is not None and vt >= an_time:
-            weight = float(np.exp(-((vt - an_time) / pd.Timedelta(hours=1)) / CYCLE_TAU_H))
-        t = g.t2m_bg.to_numpy() + weight * inc_t
-        td = np.minimum(g.td2m_bg.to_numpy() + weight * inc_td, t)
+            gap = (vt - an_time) / pd.Timedelta(hours=1)
+            if factors is None:
+                w_t = w_td = float(np.exp(-gap / CYCLE_TAU_H))
+            else:
+                g6 = int(round(gap / 6) * 6)
+                w_t, w_td = factors["t2m"].get(g6, 0.0), factors["td2m"].get(g6, 0.0)
+        t = g.t2m_bg.to_numpy() + w_t * inc_t
+        td = np.minimum(g.td2m_bg.to_numpy() + w_td * inc_td, t)
         out["hi_background"][i] = g.hi_bg.to_numpy().reshape(lat2d.shape)
         out["hi_forecast"][i] = heat_index_from_td(t, td).reshape(lat2d.shape)
         out["t2m"][i], out["td2m"][i] = t.reshape(lat2d.shape), td.reshape(lat2d.shape)
