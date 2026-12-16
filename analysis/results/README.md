@@ -107,3 +107,31 @@ Two fixes for the under-spread 2 m ensemble, same held-out-station test (day-1 1
   (0.86 vs 0.42 C at day 1, error 1.49 C) but did not beat OI on MAE in the one season available.
 - Decision: OI stays live. Revisit the rescaled EnKF once more stations are added; it is the
   candidate to put live.
+
+# Citizen stations in the OI (16 Dec 2026, Slurm job 230, commit 7e147eb)
+
+**Adding the 6 CWOP citizen stations from MADIS (obs/README.md) to the OI cuts
+day 1 heat index error at held-out official stations from 1.40 to 1.30 C
+(bias-corrected) or 1.23 C (raw) for the best setup, IFS ENS mean + land cover.**
+Same 722 cases as before; each official station held out in turn; the citizen
+stations only add innovations (they never train the background). L = 20 km,
+official error ratio 0.25, citizen ratio 1 unless noted. E0758's dew point is
+left out (about 4 C too moist).
+
+| estimate (day 1, 14:00 PHT) | AIFS (time) MAE | IFS mean (land cover) MAE | IFS mean CSI tuned |
+|---|---|---|---|
+| OI, official stations only | 1.71 | 1.40 | 0.55 |
+| + citizen, bias-corrected (r 0.25-2) | 1.66-1.67 | 1.30-1.33 | 0.57-0.58 |
+| + citizen, no bias correction | **1.56** | **1.23** | **0.61** |
+
+- The gain shows at every official station (IFS mean, land cover): NAIA
+  1.17 to 0.93, Science Garden 1.14 to 1.05, Sangley 1.91 to 1.73.
+- The citizen error ratio barely matters (0.25 to 2).
+- **Raw beats bias-corrected.** The correction is "citizen minus background"
+  on other seasons, and the background itself runs about 0.7 C cold at
+  unobserved places, so the correction removes some real signal along with the
+  sensor offsets. A correction against nearby official stations, or one
+  learned jointly with the background, should do better than either.
+- AIFS + land cover is still broken at Sangley Point (+7.9 C), as in
+  iteration 2; the citizen stations do not fix that.
+- Port Area (RPM00098425) has no reports in 2024-2026, so it is never scored.
