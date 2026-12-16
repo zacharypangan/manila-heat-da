@@ -1,0 +1,3 @@
+model,n,median_sep_km,p90_sep_km,pmin_diff_hpa
+ifs,2283,9.76,18.25,0.76
+aifs,2174,13.04,21.97,0.70
