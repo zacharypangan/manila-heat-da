@@ -54,11 +54,27 @@ VARS = ["t2m", "td2m"]
 CASE = ["init_time", "lead_h", "valid_time"]
 
 
+SCALED_LAMS = [0.5, 1.0, 2.0]
+
+
 def settings():
-    yield "oi", dict(beta=0.0, lam=1.0, mv=False)
+    yield "oi", dict(beta=0.0, lam=1.0, mv=False, scaled=False)
     for beta, lam, mv in itertools.product([1.0, 0.5], LAMS, [False, True]):
         fam = "enkf" if beta == 1.0 else "hybrid"
-        yield f"{fam}_l{lam:g}_{'mv' if mv else 'uv'}", dict(beta=beta, lam=lam, mv=mv)
+        yield f"{fam}_l{lam:g}_{'mv' if mv else 'uv'}", dict(beta=beta, lam=lam, mv=mv, scaled=False)
+    # "scaled": the ensemble's day-to-day patterns (correlations between places
+    # and between T and Td) with each member spread rescaled to the error size
+    # measured at the stations, instead of one inflation factor for all.
+    for beta, lam, mv in itertools.product([1.0, 0.5], SCALED_LAMS, [False, True]):
+        fam = "scaled" if beta == 1.0 else "scaledhyb"
+        yield f"{fam}_l{lam:g}_{'mv' if mv else 'uv'}", dict(beta=beta, lam=lam, mv=mv, scaled=True)
+
+
+def rescale(cube: np.ndarray, sig2: list[float]) -> np.ndarray:
+    """Anomalies with unit spread per case/point/variable, times the error sigma."""
+    sd = np.nanstd(cube, axis=1, ddof=1, keepdims=True)
+    out = cube / np.where(sd > 1e-6, sd, np.nan)
+    return np.nan_to_num(out) * np.sqrt(np.array(sig2))[None, None, None, :]
 
 
 def load_members(data: Path, stations: list[str]) -> pd.DataFrame:
@@ -71,6 +87,26 @@ def load_members(data: Path, stations: list[str]) -> pd.DataFrame:
     for v in VARS:
         m[f"{v}_a"] = m[v] - m.groupby(CASE + ["station_id"])[v].transform("mean")
     log.info("members: %d rows, %d members", len(m), m.ensemble_member.nunique())
+    return m
+
+
+def load_members_aifs(path: Path, st: pd.DataFrame) -> pd.DataFrame:
+    """AIFS ENS box fields (analysis/fetch_aifs_ens.py) interpolated to the stations."""
+    import xarray as xr
+    box = pd.read_parquet(path)
+    box["init_time"] = pd.to_datetime(box.init_time, utc=True)
+    ds = box.set_index(["init_time", "lead_h", "ensemble_member", "latitude", "longitude"]).to_xarray()
+    ds = ds.assign_coords(init_time=ds.init_time.to_index().tz_convert(None))
+    pts = ds.interp(latitude=xr.DataArray(st.LAT.to_numpy(float), dims="station"),
+                    longitude=xr.DataArray(st.LON.to_numpy(float), dims="station"))
+    m = pts.to_dataframe().reset_index()
+    m["station_id"] = st.station_id.to_numpy()[m.station.to_numpy()]
+    m["init_time"] = pd.to_datetime(m.init_time).dt.tz_localize("UTC")
+    m["valid_time"] = m.init_time + pd.to_timedelta(m.lead_h, unit="h")
+    for v in VARS:
+        m[f"{v}_a"] = m[v] - m.groupby(CASE + ["station_id"])[v].transform("mean")
+    log.info("AIFS ENS members: %d rows, %d runs, %d members", len(m), m.init_time.nunique(),
+             m.ensemble_member.nunique())
     return m
 
 
@@ -107,6 +143,8 @@ def analyse_held_out(pred, cube, index, st, h, sig2):
     avail = ~np.isnan(inn).any(-1)
     a_all = cube[:, :, [names.index(s) for s in others], :]
     a_h = cube[:, :, names.index(h), :]
+    sc = rescale(cube, sig2)
+    sa_all, sa_h = sc[:, :, [names.index(s) for s in others], :], sc[:, :, names.index(h), :]
     has_ens = ~np.isnan(a_all).any((1, 2, 3)) & ~np.isnan(a_h).any((1, 2))
     out = pd.DataFrame(index=index)
     for c in ["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"]:
@@ -129,8 +167,9 @@ def analyse_held_out(pred, cube, index, st, h, sig2):
             b_to, b_oo = static_blocks(d_to, d_oo, sig2, OI_L)
             loc_to, loc_oo = point_blocks(d_to, d_oo, 2, LOC_L, s["mv"])
             r_oo = np.diag(np.repeat(r_diag, len(use)))
-            ao = a_all[rows][:, :, use_idx, :].transpose(0, 1, 3, 2).reshape(rows.sum(), cube.shape[1], -1)
-            at = a_h[rows]
+            src_all, src_h = (sa_all, sa_h) if s["scaled"] else (a_all, a_h)
+            ao = src_all[rows][:, :, use_idx, :].transpose(0, 1, 3, 2).reshape(rows.sum(), cube.shape[1], -1)
+            at = src_h[rows]
             ao, at = np.nan_to_num(ao), np.nan_to_num(at)
             k = hybrid_gain(at, ao, b_to, b_oo, r_oo, loc_to, loc_oo, s["lam"], s["beta"])
             y = inn[rows][:, use_idx, :].transpose(0, 2, 1).reshape(rows.sum(), -1)
@@ -156,7 +195,8 @@ def pick_per_season(res: pd.DataFrame, family: str, day: int | None = 1) -> pd.S
     mae = pd.DataFrame({c: (aft[c] - aft.hi_obs).abs().groupby(aft.season).mean() for c in cols})
     pick = {}
     for s in mae.index:
-        pick[s] = mae.drop(index=s).mean().idxmin()
+        other = mae.drop(index=s) if len(mae) > 1 else mae  # one fold only: in-sample (flagged in the log)
+        pick[s] = other.mean().idxmin()
     return pd.Series(pick)
 
 
@@ -172,13 +212,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, default=Path("data"))
     ap.add_argument("--out", type=Path, default=Path("analysis/results"))
+    ap.add_argument("--members", default="ifs", choices=["ifs", "aifs"],
+                    help="ensemble for the covariances (the background is always the IFS ENS mean)")
+    ap.add_argument("--aifs-file", type=Path, default=Path("analysis/inputs/aifs-ens-box_2026.parquet"))
+    ap.add_argument("--seasons", nargs="*", type=int, help="test only these seasons")
+    ap.add_argument("--tag", default="", help="suffix for output files")
+    ap.add_argument("--skip-cycling", action="store_true")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args.out.mkdir(parents=True, exist_ok=True)
     df, st = load(args.data)
     d = df[df.model == MODEL].copy()
     names = list(st.station_id)
-    mem = load_members(args.data, names)
+    mem = load_members(args.data, names) if args.members == "ifs" else load_members_aifs(args.aifs_file, st)
     index = pd.MultiIndex.from_frame(d[CASE].drop_duplicates().sort_values(CASE))
     cube = anomaly_cube(mem, index, names)
     log.info("anomaly cube %s, cases with members: %.0f%%", cube.shape,
@@ -188,6 +234,8 @@ def main() -> int:
     parts = []
     for mode_name, mode in [("time", False), ("cov", "covariates")]:
         for s in sorted(d[d.common].season.unique()):
+            if args.seasons and s not in args.seasons:
+                continue
             test = d[d.season == s]
             sel = index.get_level_values("init_time").year == s
             for h in sorted(test.station_id.unique()):
@@ -206,21 +254,26 @@ def main() -> int:
     res = res[res.common & res.has_ens].copy()
     res["model"] = res.background  # summarise/add_tuned_alerts group by "model"
     res["hi_bg"] = heat_index_from_td(res.t2m_bg, res.td2m_bg)
+    if res.season.nunique() == 1:  # one season: settings and alert thresholds picked month-out instead
+        log.info("single season: leave-one-month-out picking")
+        res["season"] = res.valid_time.dt.month
+    fams = ["enkf", "hybrid", "scaled", "scaledhyb"]
     picks = {}
     for bg, g in res.groupby("background"):
-        for fam in ["enkf", "hybrid"]:
+        for fam in fams:
             picks[(bg, fam)] = pick_per_season(g, fam)
-    for fam in ["enkf", "hybrid"]:
+    for fam in fams:
         res[f"hi_{fam}"] = np.nan
         for bg in res.background.unique():
             sub = res.background == bg
             res.loc[sub] = apply_pick(res.loc[sub].copy(), picks[(bg, fam)], f"hi_{fam}")
-    cols = {"background": "hi_bg", "OI (current)": "hi_oi", "EnKF": "hi_enkf", "hybrid EnKF + OI": "hi_hybrid"}
+    cols = {"background": "hi_bg", "OI (current)": "hi_oi", "EnKF": "hi_enkf", "hybrid EnKF + OI": "hi_hybrid",
+            "EnKF, spread rescaled": "hi_scaled", "hybrid, spread rescaled": "hi_scaledhyb"}
     res = add_tuned_alerts(res, cols)
     t1 = summarise(res[res.day == 1], cols, ["model"]).rename(columns={"model": "background"})
     t1_st = summarise(res[res.day == 1], {k: v for k, v in cols.items() if k != "background"},
                       ["model", "station_id"]).rename(columns={"model": "background"})
-    grid_cols = {c: c for c in setting_cols(res, "enkf") + setting_cols(res, "hybrid")}
+    grid_cols = {c: c for f in fams for c in setting_cols(res, f)}
     grid = summarise(res[res.day == 1], grid_cols, ["model"])[["model", "estimate", "hi_mae", "hi_bias"]]
     grid = grid.rename(columns={"model": "background"})
     pick_tab = pd.DataFrame([dict(background=bg, family=fam, **{str(s): c.replace("hi_", "") for s, c in p.items()})
@@ -232,12 +285,24 @@ def main() -> int:
         "bg_rmse_T": [np.sqrt(((aft[aft.day == k].t2m_obs - aft[aft.day == k].t2m_bg) ** 2).mean()) for k in [1, 2, 3]],
         "oi_sigma_b_T": [np.sqrt(aft.sig2_t.mean())] * 3,
     }).round(2)
-    t1.to_csv(args.out / "enkf_unobserved_place.csv", index=False)
-    grid.to_csv(args.out / "enkf_grid.csv", index=False)
+    tag = args.tag
+    t1.to_csv(args.out / f"enkf_unobserved_place{tag}.csv", index=False)
+    grid.to_csv(args.out / f"enkf_grid{tag}.csv", index=False)
+    if args.skip_cycling:
+        md = [f"# Stage 5: {args.members.upper()} ENS covariances vs OI{tag}", "",
+              f"Seasons tested: {sorted(res.valid_time.dt.year.unique())}; picking folds: {sorted(res.season.unique())}.", "",
+              "## Test 1 (day 1)", "", to_md(t1), "", "### By station", "", to_md(t1_st), "",
+              "### Settings picked", "", to_md(pick_tab), "", "### All settings", "", to_md(grid), "",
+              "### Spread vs error (T, 14:00 PHT)", "", to_md(spread), ""]
+        (args.out / f"enkf_evaluation{tag}.md").write_text("\n".join(md))
+        log.info("wrote %s", args.out / f"enkf_evaluation{tag}.md")
+        return 0
 
     # ---- Test 2: cycling at known stations ----
     cyc_parts = []
     for s in sorted(d[d.common].season.unique()):
+        if args.seasons and s not in args.seasons:
+            continue
         train, test = d[d.season != s], d[d.season == s]
         bgm = BackgroundModel(use_place=False).fit(train)
         p_tr, p_te = bgm.predict(train), bgm.predict(test)
@@ -322,7 +387,7 @@ def main() -> int:
         rows2.append(summarise(g, c2, ["model", "day"]))
     s_cyc = pd.concat(rows2, ignore_index=True)
     s_cyc = s_cyc[s_cyc.n > 0]  # analysis at 14:00 day 0 leaves no day-1 afternoon to forecast
-    s_cyc.to_csv(args.out / "enkf_cycling.csv", index=False)
+    s_cyc.to_csv(args.out / f"enkf_cycling{tag}.csv", index=False)
 
     md = [
         "# Stage 5: ensemble (EnKF-style) assimilation vs OI",
@@ -356,8 +421,8 @@ def main() -> int:
         to_md(s_cyc),
         "",
     ]
-    (args.out / "enkf_evaluation.md").write_text("\n".join(md))
-    log.info("wrote %s", args.out / "enkf_evaluation.md")
+    (args.out / f"enkf_evaluation{tag}.md").write_text("\n".join(md))
+    log.info("wrote %s", args.out / f"enkf_evaluation{tag}.md")
     return 0
 
 

@@ -85,3 +85,25 @@ seasons, each station held out in turn, settings picked on the other seasons.
 - When the ensemble could earn its place: calibrated spread (e.g. inflation fitted to
   innovations, or AIFS ENS), more observations (PAGASA AWS, citizen stations), or a
   1 km ensemble from perturbing the background model.
+
+## Stage 5b: fixing the ensemble spread (Slurm job 227, Dec 2026)
+
+Two fixes for the under-spread 2 m ensemble, same held-out-station test (day-1 14:00 HI, land-cover background):
+
+| estimate | 2024-26, IFS ENS | 2026 only, IFS ENS | 2026 only, AIFS ENS |
+|---|---|---|---|
+| OI (current) | MAE 1.40, CSI 0.44 | 1.40, 0.47 | 1.40, 0.47 |
+| EnKF, one inflation factor | 1.40, 0.46 | 1.41, 0.51 | 1.43, 0.54 |
+| EnKF, spread rescaled to station error | **1.36, 0.48** | 1.42, 0.51 | 1.44, 0.46 |
+| hybrid, spread rescaled | 1.37, 0.48 | 1.41, 0.49 | 1.42, 0.47 |
+
+(CSI at the fixed 42 C level; 2026-only settings picked month-out.)
+
+- Rescaling each case's member spread to the error size measured at the stations (keeping the
+  ensemble's day-to-day patterns) is the first ensemble variant to beat OI over three seasons,
+  with the same setting picked in every season (lambda 2, univariate). The gain (0.04 C MAE, +0.04 CSI)
+  is small and within what 3 stations can resolve.
+- AIFS ENS (fetched for Mar-May 2026 with analysis/fetch_aifs_ens.py) has twice the IFS spread
+  (0.86 vs 0.42 C at day 1, error 1.49 C) but did not beat OI on MAE in the one season available.
+- Decision: OI stays live. Revisit the rescaled EnKF once more stations are added; it is the
+  candidate to put live.
