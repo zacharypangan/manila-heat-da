@@ -8,8 +8,10 @@
    the range seen at the stations so it never extrapolates), giving 1 km T,
    Td and heat index.
 3. Fetch the latest METAR reports from NAIA (RPLL) and Sangley Point (RPLS)
-   from aviationweather.gov, and run optimal interpolation at the latest
-   synoptic hour: the analysis map.
+   from aviationweather.gov, plus the 3-hourly SYNOPs from PAGASA's Sangley
+   Point station (WMO 98428) from OGIMET, used when Sangley has no METAR
+   (none in 2026). Run optimal interpolation at the latest synoptic hour:
+   the analysis map.
 4. Carry the analysis increment into the forecast with a weight that decays
    with lead time (simple cycling).
 Writes a NetCDF file and a PNG of the analysis and the day 1-3 14:00 PHT maps.
@@ -42,6 +44,12 @@ from heatda.static import MAP_BOX, at_points  # noqa: E402
 log = logging.getLogger("run_live")
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 LIVE_STATIONS = {"RPLL": (14.5086, 121.0196), "RPLS": (14.4947, 120.9114)}
+# Sangley Point sends no METARs (none in GHCNh or on aviationweather.gov in
+# 2026), but PAGASA's synoptic station there reports every 3 hours. Its SYNOPs
+# are the Sangley series in GHCNh that the background and OI were fitted on.
+# Read from OGIMET; used for a station with no METAR near the analysis time.
+SYNOP_URL = "https://www.ogimet.com/cgi-bin/getsynop"
+SYNOP_IDS = {"RPLS": "98428"}
 OI = dict(length_km=20.0, ratio=0.25)  # L 20-40 km, r 0.25 best in held-out tests (Dec 2026)
 CYCLE_TAU_H = 12.0  # fallback decay exp(-gap / tau) if no fitted weights
 # Since Dec 2026 the increment is carried forward with weights fitted on past
@@ -144,6 +152,77 @@ def fetch_metars() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def parse_synop(report: str) -> tuple[float, float]:
+    """Air temperature and dew point (C) from section 1 of a land SYNOP (FM 12).
+
+    Section 1 runs AAXX YYGGi IIiii iRixhVV Nddff [00fff] 1snTTT 2snTdTdTd 3...
+    Only the two groups after Nddff (and after 00fff, sent for winds of 99
+    units or more) are read, and only before 333: Nddff can look like a
+    temperature group (10000 is calm with 1 okta of cloud), and so can the max
+    and min temperatures in section 3 (some reports go straight to 333). NaN
+    where a value is missing: 1//// or 2////, or 29UUU, a relative humidity
+    sent in place of the dew point.
+    """
+    groups = report.replace("=", " ").split()
+    t = td = np.nan
+    if "AAXX" not in groups:
+        return t, td
+    section1 = []
+    for g in groups[groups.index("AAXX") + 1:]:
+        if g in ("333", "444", "555"):  # next section; section 1 groups have 5 characters
+            break
+        section1.append(g)
+    rest = section1[4:]  # after YYGGi IIiii iRixhVV Nddff
+    if rest and rest[0].startswith("00"):
+        rest = rest[1:]
+    for g in rest[:2]:
+        if len(g) == 5 and g[0] in "12" and g[1] in "01" and g[2:].isdigit():
+            value = (-1 if g[1] == "1" else 1) * int(g[2:]) / 10
+            t, td = (value, td) if g[0] == "1" else (t, value)
+    return t, td
+
+
+def fetch_synops(hours: int = 12) -> pd.DataFrame:
+    """SYNOPs of the last `hours` for SYNOP_IDS from OGIMET, in fetch_metars' columns.
+
+    Best effort: OGIMET is a volunteer service with rate limits, so a failed
+    request is logged and the analysis goes ahead on the METARs.
+    """
+    now = pd.Timestamp.now(tz="UTC")
+    span = dict(begin=f"{now - pd.Timedelta(hours=hours):%Y%m%d%H%M}", end=f"{now:%Y%m%d%H%M}")
+    rows = []
+    for station, wmo in SYNOP_IDS.items():
+        try:
+            r = requests.get(SYNOP_URL, params=dict(block=wmo, **span), timeout=60,
+                             headers={"User-Agent": "heat-poc/0.1"})
+            r.raise_for_status()
+        except requests.RequestException as exc:
+            log.warning("no SYNOPs for %s (WMO %s): %s", station, wmo, exc)
+            continue
+        found = 0
+        for line in r.text.splitlines():  # IIiii,YYYY,MM,DD,HH,mm,AAXX ...=
+            f = line.split(",", 6)
+            if len(f) < 7 or f[0] != wmo or not all(x.isdigit() for x in f[1:6]):
+                continue
+            found += 1
+            t, td = parse_synop(f[6])
+            if not (np.isnan(t) or np.isnan(td)):
+                time = pd.to_datetime("".join(f[1:6]), format="%Y%m%d%H%M", utc=True)
+                rows.append(dict(station=station, time=time, t2m=t, td2m=td))
+        if not found:
+            log.warning("no SYNOPs for %s (WMO %s) in the last %d h; OGIMET sent: %.200s",
+                        station, wmo, hours, r.text.strip())
+    return pd.DataFrame(rows)
+
+
+def reports_near(obs: pd.DataFrame, vt: pd.Timestamp) -> pd.DataFrame:
+    """One report per station within 30 minutes of vt: its latest METAR, else its latest SYNOP."""
+    if len(obs) == 0:
+        return obs
+    near = obs[(obs.time - vt).abs() <= pd.Timedelta(minutes=30)]
+    return near.sort_values(["source", "time"], ascending=[False, True]).drop_duplicates("station", keep="last")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, default=Path("data"))
@@ -184,14 +263,14 @@ def main() -> int:
     pred = model.predict(df, clip=True)
 
     # Analysis at the latest valid time with live reports within 30 minutes.
-    metars = fetch_metars()
-    log.info("METARs:\n%s", metars.to_string(index=False) if len(metars) else "none")
+    obs = [f.assign(source=s) for f, s in ((fetch_metars(), "METAR"), (fetch_synops(), "SYNOP")) if len(f)]
+    obs = pd.concat(obs, ignore_index=True) if obs else pd.DataFrame()
+    log.info("live reports:\n%s", obs.to_string(index=False) if len(obs) else "none")
     an_time, inc_t, inc_td = None, np.zeros(n_grid), np.zeros(n_grid)
     for vt in sorted(pred.valid_time.unique(), reverse=True):
-        near = metars[(metars.time - vt).abs() <= pd.Timedelta(minutes=30)] if len(metars) else metars
+        near = reports_near(obs, vt)
         if len(near) == 0:
             continue
-        near = near.sort_values("time").drop_duplicates("station", keep="last")
         idx = [n_grid + list(LIVE_STATIONS).index(s) for s in near.station]
         bg = pred[(pred.valid_time == vt)].set_index("p")
         d_t = near.t2m.to_numpy() - bg.loc[idx, "t2m_bg"].to_numpy()
@@ -199,8 +278,8 @@ def main() -> int:
         w = oi_weights(lat2d.ravel(), lon2d.ravel(), [LIVE_STATIONS[s][0] for s in near.station],
                        [LIVE_STATIONS[s][1] for s in near.station], **OI)
         an_time, inc_t, inc_td = vt, w @ d_t, w @ d_td
-        log.info("analysis at %s from %s; innovations T %s Td %s", vt, list(near.station),
-                 np.round(d_t, 2), np.round(d_td, 2))
+        log.info("analysis at %s from %s; innovations T %s Td %s", vt,
+                 [f"{s} {src}" for s, src in zip(near.station, near.source)], np.round(d_t, 2), np.round(d_td, 2))
         break
 
     try:
