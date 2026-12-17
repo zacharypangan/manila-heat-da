@@ -22,7 +22,7 @@ later runs go under `data/ecmwf/ph/`.
 | 1 | Scorecard of raw IFS ENS and AIFS heat index vs stations | `scorecard/` | `scorecard/run_stage1.sh` |
 | 2 | Background: bias correction (step 1), 1 km place covariates (step 2) | `background/`, `heatda/` | `background/run_bias.sh` |
 | 3 | Analysis: optimal interpolation of station innovations, plus cycling | `analysis/`, `heatda/model.py` | `analysis/run_eval.sh` |
-| 4 | Live maps: latest run + live METARs from NAIA and Sangley Point | `live/` | `live/run_live.sh` |
+| 4 | Live maps: latest run + live reports (NAIA METARs, Sangley Point SYNOPs) | `live/` | `live/run_live.sh` |
 
 Results so far: `scorecard/results/README.md`, `background/results/README.md`.
 Under Slurm, submit from the repo root (`sbatch -p cpu -D . script.sh`).
