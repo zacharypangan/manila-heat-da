@@ -39,8 +39,8 @@ FINDU_NEAR = "http://www.findu.com/cgi-bin/wxnear.cgi"
 PAGASA_AWS = "https://bagong.pagasa.dost.gov.ph/automated-weather-station"
 CENTER = (14.58, 121.02)
 RADIUS_KM = 30
-# Seen 15 Dec 2026; the nearby-list lookup adds any new ones.
-KNOWN_CWOP = ["FW0027", "FW9028"]
+# Seen live 15 Dec 2026 (FW*) or in MADIS 2025-26; the nearby-list lookup adds new ones.
+KNOWN_CWOP = ["FW0027", "FW9028", "EW0758", "GW6113", "GW3645"]
 HEADERS = {"User-Agent": "heat-poc/0.1 (open-data research)"}
 PHT = "Asia/Manila"
 

@@ -8,8 +8,11 @@
    the range seen at the stations so it never extrapolates), giving 1 km T,
    Td and heat index.
 3. Fetch the latest METAR reports from NAIA (RPLL) and Sangley Point (RPLS)
-   from aviationweather.gov, and run optimal interpolation at the latest
-   synoptic hour: the analysis map.
+   from aviationweather.gov, add the citizen (CWOP) reports saved hourly by
+   obs/archive_obs.py, and run optimal interpolation at the latest synoptic
+   hour: the analysis map. Citizen reports are corrected by their offset from
+   the official stations (fitted in analysis/evaluate_extra.py, saved in
+   analysis/results/citizen_offsets.json) and get a larger observation error.
 4. Carry the analysis increment into the forecast with a weight that decays
    with lead time (simple cycling).
 Writes a NetCDF file and a PNG of the analysis and the day 1-3 14:00 PHT maps.
@@ -51,6 +54,8 @@ CYCLE_GAPS = list(range(0, 73, 6))
 # IFS ENS mean + land cover + OI alerts best at ~40.75 C, below PAGASA's 42 C,
 # because the analysis still runs slightly cool on the hottest afternoons.
 ALERT_C = {"ifs-ens": 40.75}
+CITIZEN_RATIO = 1.0  # citizen error ratio (0.25-2 all similar in the Dec 2026 test)
+CITIZEN_OFFSETS = ROOT / "analysis" / "results" / "citizen_offsets.json"
 MODEL_NAME = {"aifs-single": "aifs-single", "ifs-ens": "ifs-ens-mean",
               "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}
 
@@ -144,11 +149,58 @@ def fetch_metars() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def madis_id(cwop_id: str) -> str:
+    """CWOP:FW0027 -> MADIS:APRSWXNET:F0027 (MADIS drops the W of the call sign)."""
+    call = cwop_id.split(":", 1)[-1]
+    if len(call) > 2 and call[1] == "W":
+        call = call[0] + call[2:]
+    return f"MADIS:APRSWXNET:{call}"
+
+
+def load_citizens(folder: Path | None, since: pd.Timestamp) -> pd.DataFrame:
+    """Recent citizen reports (obs/archive_obs.py output) with the MADIS id."""
+    if folder is None or not folder.exists():
+        return pd.DataFrame()
+    files = sorted(folder.glob("cwop_*.parquet"))[-2:]
+    if not files:
+        return pd.DataFrame()
+    df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    df["time"] = pd.to_datetime(df["time"], utc=True)
+    df = df[(df.time >= since) & df.t2m.between(15, 45)].copy()
+    df.loc[~df.td2m.between(5, 35) | (df.td2m > df.t2m + 0.5), "td2m"] = np.nan
+    df["station"] = df.station_id.map(madis_id)
+    return df
+
+
+def citizen_offsets(path: Path, product: str) -> dict:
+    import json
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text()).get(MODEL_NAME[product], {})
+
+
+def correct_citizens(near: pd.DataFrame, offsets: dict, mode: str) -> pd.DataFrame:
+    """Apply the neighbour offset (mode nb: all of it, nb50: half, raw: none).
+    In nb/nb50 a station or variable without a fitted offset is not used."""
+    near = near.copy()
+    share = {"raw": 0.0, "nb": 1.0, "nb50": 0.5}[mode]
+    for v in ("t2m", "td2m"):
+        off = np.array([offsets.get(f"{s}|{v}|{int(h)}", np.nan) for s, h in zip(near.station, near.hour)])
+        if share == 0:
+            continue
+        near[v] = near[v].to_numpy() - share * off
+    return near
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, default=Path("data"))
     ap.add_argument("--product", default="ifs-ens", choices=list(MODEL_NAME))
     ap.add_argument("--out", type=Path, default=Path("data/live"))
+    ap.add_argument("--citizens", type=Path, default=None,
+                    help="folder of obs/archive_obs.py output (cwop_*.parquet); default <data>/obs_live")
+    ap.add_argument("--citizen-mode", default="nb", choices=["raw", "nb", "nb50", "off"],
+                    help="citizen bias correction against the official stations (see analysis/results)")
     ap.add_argument("--place", default="none", choices=["none", "lst", "lst_prior", "covariates"],
                     help="place correction for the background (see analysis/results)")
     args = ap.parse_args()
@@ -161,11 +213,21 @@ def main() -> int:
     grid = static.sel(latitude=slice(MAP_BOX["lat_max"], MAP_BOX["lat_min"]),
                       longitude=slice(MAP_BOX["lon_min"], MAP_BOX["lon_max"]))
     lat2d, lon2d = np.meshgrid(grid.latitude.values, grid.longitude.values, indexing="ij")
-    pts_lat = np.concatenate([lat2d.ravel(), [v[0] for v in LIVE_STATIONS.values()]])
-    pts_lon = np.concatenate([lon2d.ravel(), [v[1] for v in LIVE_STATIONS.values()]])
-    n_grid = lat2d.size
-
     init = pd.Timestamp(fc.time.values).tz_localize("UTC")
+
+    # Observation points: official METAR stations, then citizen stations.
+    cit = pd.DataFrame()
+    if args.citizen_mode != "off":
+        cit = load_citizens(args.citizens or args.data / "obs_live", init - pd.Timedelta(hours=1))
+    cit_pos = (cit.groupby("station")[["lat", "lon"]].median() if len(cit)
+               else pd.DataFrame(columns=["lat", "lon"]))
+    obs_pos = {**LIVE_STATIONS, **{s: (r.lat, r.lon) for s, r in cit_pos.iterrows()}}
+    log.info("citizen stations with recent reports: %s (mode %s)", list(cit_pos.index), args.citizen_mode)
+    pts_lat = np.concatenate([lat2d.ravel(), [v[0] for v in obs_pos.values()]])
+    pts_lon = np.concatenate([lon2d.ravel(), [v[1] for v in obs_pos.values()]])
+    n_grid = lat2d.size
+    offsets = citizen_offsets(CITIZEN_OFFSETS, args.product)
+
     fcs = fc.sortby("latitude").interp(latitude=xr.DataArray(pts_lat, dims="p"),
                                        longitude=xr.DataArray(pts_lon, dims="p"))
     steps = pd.to_timedelta(fc.step.values)
@@ -187,20 +249,42 @@ def main() -> int:
     metars = fetch_metars()
     log.info("METARs:\n%s", metars.to_string(index=False) if len(metars) else "none")
     an_time, inc_t, inc_td = None, np.zeros(n_grid), np.zeros(n_grid)
+    now = pd.Timestamp.now(tz="UTC")
     for vt in sorted(pred.valid_time.unique(), reverse=True):
-        near = metars[(metars.time - vt).abs() <= pd.Timedelta(minutes=30)] if len(metars) else metars
-        if len(near) == 0:
+        if vt > now + pd.Timedelta(minutes=30):
             continue
-        near = near.sort_values("time").drop_duplicates("station", keep="last")
-        idx = [n_grid + list(LIVE_STATIONS).index(s) for s in near.station]
+        frames = []
+        for src, ratio in ((metars, OI["ratio"]), (cit, CITIZEN_RATIO)):
+            if len(src) == 0:
+                continue
+            n = src[(src.time - vt).abs() <= pd.Timedelta(minutes=30)].copy()
+            if len(n) == 0:
+                continue
+            # the report closest to the hour, per station
+            n["gap"] = (n.time - vt).abs()
+            n = n.sort_values("gap").drop_duplicates("station")
+            n["ratio"], n["hour"] = ratio, vt.hour
+            if src is cit:
+                n = correct_citizens(n, offsets, args.citizen_mode)
+            frames.append(n[["station", "t2m", "td2m", "ratio"]])
+        if not frames:
+            continue
+        near = pd.concat(frames, ignore_index=True)
         bg = pred[(pred.valid_time == vt)].set_index("p")
-        d_t = near.t2m.to_numpy() - bg.loc[idx, "t2m_bg"].to_numpy()
-        d_td = near.td2m.to_numpy() - bg.loc[idx, "td2m_bg"].to_numpy()
-        w = oi_weights(lat2d.ravel(), lon2d.ravel(), [LIVE_STATIONS[s][0] for s in near.station],
-                       [LIVE_STATIONS[s][1] for s in near.station], **OI)
-        an_time, inc_t, inc_td = vt, w @ d_t, w @ d_td
-        log.info("analysis at %s from %s; innovations T %s Td %s", vt, list(near.station),
-                 np.round(d_t, 2), np.round(d_td, 2))
+        inc = {}
+        for v in ("t2m", "td2m"):
+            ok = near[near[v].notna()]
+            if ok.empty:
+                inc[v] = np.zeros(n_grid)
+                continue
+            idx = [n_grid + list(obs_pos).index(s) for s in ok.station]
+            d = ok[v].to_numpy() - bg.loc[idx, f"{v}_bg"].to_numpy()
+            w = oi_weights(lat2d.ravel(), lon2d.ravel(), [obs_pos[s][0] for s in ok.station],
+                           [obs_pos[s][1] for s in ok.station], OI["length_km"], ok.ratio.to_numpy())
+            inc[v] = w @ d
+            log.info("analysis at %s, %s innovations: %s", vt, v,
+                     dict(zip(ok.station, np.round(d, 2))))
+        an_time, inc_t, inc_td = vt, inc["t2m"], inc["td2m"]
         break
 
     try:
@@ -232,8 +316,13 @@ def main() -> int:
                     attrs={"run": fc.attrs["run"], "product": args.product, "place": args.place,
                            "alert_c": ALERT_C.get(args.product, 42.0),
                            "analysis_time": str(an_time) if an_time is not None else "none",
+                           "citizen_mode": args.citizen_mode,
                            "note": "Experimental. Not an official warning. PAGASA issues heat advisories."})
     ds["land"] = (("latitude", "longitude"), (grid.water_frac.values < 0.5))
+    ds.attrs["citizen_stations"] = ",".join(cit_pos.index)
+    if len(cit_pos):
+        ds.attrs["citizen_lat"] = cit_pos.lat.to_numpy(float)
+        ds.attrs["citizen_lon"] = cit_pos.lon.to_numpy(float)
     made = pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%MZ")
     stem = f"heat_{args.product}_{fc.attrs['run']}_made{made}"
     ds.to_netcdf(args.out / f"{stem}.nc")
@@ -262,6 +351,8 @@ def plot(ds: xr.Dataset, path: Path) -> None:
                        colors="purple", linewidths=1.2, linestyles="--")
         for name, (la, lo) in LIVE_STATIONS.items():
             ax.plot(lo, la, "k^", ms=5)
+        ax.plot(np.atleast_1d(ds.attrs.get("citizen_lon", [])), np.atleast_1d(ds.attrs.get("citizen_lat", [])),
+                "ko", ms=3, mfc="none")
         ax.set_title(title, fontsize=10)
         ax.set_aspect(1 / np.cos(np.deg2rad(14.6)))
     label = "Heat index (C); lines at PAGASA levels 27/33/42/52"

@@ -85,3 +85,30 @@ def test_madis_read_box(tmp_path):
     assert np.isnan(t.loc["FW0027", "t2m"])  # failed QC (X)
     assert t.loc["FW0027", "td2m"] == pytest.approx(26.0)
     assert t.loc["FW9028", "station_id"] == "MADIS:APRSWXNET:FW9028"
+
+
+def test_live_citizen_helpers(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "live"))
+    import run_live
+
+    assert run_live.madis_id("CWOP:FW0027") == "MADIS:APRSWXNET:F0027"
+    assert run_live.madis_id("CWOP:GW6113") == "MADIS:APRSWXNET:G6113"
+    now = pd.Timestamp("2026-12-17 06:05", tz="UTC")
+    pd.DataFrame({"station_id": ["CWOP:FW0027", "CWOP:FW0027", "CWOP:EW0758"],
+                  "time": [now, now - pd.Timedelta(days=2), now], "lat": [14.487, 14.487, 14.65],
+                  "lon": [121.017, 121.017, 120.978], "t2m": [33.0, 30.0, 34.0], "td2m": [26.0, 25.0, 50.0],
+                  "rh": [70, 70, 70]}).to_parquet(tmp_path / "cwop_202612.parquet")
+    cit = run_live.load_citizens(tmp_path, now - pd.Timedelta(hours=1))
+    assert list(cit.station) == ["MADIS:APRSWXNET:F0027", "MADIS:APRSWXNET:E0758"]
+    assert np.isnan(cit.td2m.iloc[1])  # impossible dew point dropped
+    near = cit.assign(hour=6)
+    off = {"MADIS:APRSWXNET:F0027|t2m|6": -1.0, "MADIS:APRSWXNET:F0027|td2m|6": 1.5}
+    nb = run_live.correct_citizens(near, off, "nb")
+    assert nb.t2m.iloc[0] == 34.0 and nb.td2m.iloc[0] == 24.5
+    assert np.isnan(nb.t2m.iloc[1])  # no offset fitted -> not used
+    half = run_live.correct_citizens(near, off, "nb50")
+    assert half.t2m.iloc[0] == 33.5
+    raw = run_live.correct_citizens(near, off, "raw")
+    assert raw.t2m.iloc[1] == 34.0

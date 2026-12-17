@@ -5,11 +5,17 @@ the background is fitted on the other seasons at the other official stations,
 and OI at h uses only other stations. The citizen stations are never used to
 fit the background; they only add innovations to the OI.
 
-Citizen reports are bias-corrected first: for each citizen station, variable
-and hour of day, the mean (observed - background) over the other seasons is
-subtracted (leave-season-out, at least MIN_BIAS_N cases, otherwise the station
-is not used that season). They also get a larger observation error than the
-official stations.
+Citizen reports are tested raw and with two bias corrections, each fitted per
+station, variable and hour of day on the other seasons (leave-season-out, at
+least MIN_BIAS_N cases):
+  - "bg":    mean (observed - background); found in job 230 to remove real
+             signal, because the background itself is biased there.
+  - "nb":    mean (observed - official-station analysis at that point), i.e.
+             against what the nearby official stations (the held-out one
+             excluded) imply through OI. Removes the sensor and siting offset
+             relative to the official network.
+  - "nb50":  half of the "nb" offset (shrunk).
+Citizen stations get their own observation error ratio.
 
 Inputs:
   <data>/stations, <data>/forecasts, <data>/static   (as evaluate.py)
@@ -41,7 +47,7 @@ sys.path.insert(0, str(ROOT / "scorecard"))
 sys.path.insert(0, str(ROOT / "analysis"))
 from evaluate import add_tuned_alerts, load, summarise  # noqa: E402
 from heatda.heat import heat_index_from_td  # noqa: E402
-from heatda.model import BackgroundModel, add_time_features, distance_km  # noqa: E402
+from heatda.model import BackgroundModel, add_time_features, distance_km, oi_weights  # noqa: E402
 from heatda.static import at_points  # noqa: E402
 from score import load_forecasts, load_obs, to_md  # noqa: E402
 
@@ -101,6 +107,64 @@ def citizen_bias(p_other: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(rows, ignore_index=True)
 
 
+def neighbour_offsets(p_off: pd.DataFrame, p_ex: pd.DataFrame, pos: pd.DataFrame,
+                      officials: list[str], min_n: int = MIN_BIAS_N) -> pd.DataFrame:
+    """Mean (citizen observed - OI analysis from the official stations at the
+    citizen's point), per citizen station, variable and hour of day."""
+    cols = ["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"]
+    off = [o for o in officials if o in set(p_off.station_id)]
+    if not off or p_ex.empty:
+        return pd.DataFrame(columns=["station_id", "hour", "mean", "count", "var"])
+    w_off = (p_off[p_off.station_id.isin(off)].drop_duplicates(KEY + ["station_id"])
+             .set_index(KEY + ["station_id"])[cols].unstack("station_id"))
+    w_ex = p_ex.drop_duplicates(KEY + ["station_id"]).set_index(KEY + ["station_id"])[cols].unstack("station_id")
+    w_off, w_ex = w_off.align(w_ex, join="inner", axis=0)
+    off = [o for o in off if o in w_off["t2m_bg"].columns]
+    hours = w_ex.index.get_level_values("valid_time").hour
+    lat, lon = pos.LAT[off].to_numpy(), pos.LON[off].to_numpy()
+    rows = []
+    for v in ["t2m", "td2m"]:
+        inn = (w_off[f"{v}_obs"][off] - w_off[f"{v}_bg"][off]).to_numpy()
+        has = ~np.isnan(inn).all(axis=1)
+        for c in w_ex[f"{v}_obs"].columns:
+            inc = oi_point(pos.LAT[c], pos.LON[c], lat, lon, np.full(len(off), R_OFFICIAL), inn)
+            res = w_ex[f"{v}_obs"][c].to_numpy() - (w_ex[f"{v}_bg"][c].to_numpy() + inc)
+            res[~has] = np.nan
+            g = pd.Series(res).groupby(np.asarray(hours)).agg(["mean", "count"]).reset_index()
+            g = g.rename(columns={"index": "hour"}).assign(station_id=c, var=v)
+            rows.append(g[g["count"] >= min_n])
+    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+
+
+def apply_offsets(p: pd.DataFrame, offsets: pd.DataFrame, share: float = 1.0) -> pd.DataFrame:
+    """Subtract share x offset from citizen obs; no offset (too few cases) -> obs dropped."""
+    p = p.copy()
+    for v in ["t2m", "td2m"]:
+        b = offsets[offsets["var"] == v].set_index(["station_id", "hour"])["mean"]
+        k = pd.MultiIndex.from_frame(p[["station_id", "hour"]])
+        p[f"{v}_obs"] = p[f"{v}_obs"].to_numpy() - share * b.reindex(k).to_numpy()
+    return p
+
+
+def write_live_offsets(df: pd.DataFrame, ex: pd.DataFrame, st: pd.DataFrame, pos: pd.DataFrame,
+                       path: Path) -> None:
+    """Neighbour offsets from all seasons and all official stations, per model,
+    for the live map (live/run_live.py). Background: time + land cover for the
+    IFS ENS models (as live), time only for AIFS."""
+    import json
+    out = {}
+    for model, d in df.groupby("model"):
+        e = ex[ex.model == model]
+        if e.empty:
+            continue
+        bgm = BackgroundModel(use_place=False if model == "aifs-single" else "covariates").fit(d)
+        nb = neighbour_offsets(bgm.predict(d), bgm.predict(e), pos, list(st.station_id))
+        out[model] = {f"{r.station_id}|{r['var']}|{int(r.hour)}": round(float(r["mean"]), 3)
+                      for _, r in nb.iterrows()}
+    path.write_text(json.dumps(out, indent=1, sort_keys=True))
+    log.info("wrote %s", path)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, default=Path("data"))
@@ -116,7 +180,7 @@ def main() -> int:
     pos = pd.concat([st[["station_id", "LAT", "LON"]], st_ex[["station_id", "LAT", "LON"]]]).set_index("station_id")
     citizens = list(st_ex.station_id)
 
-    parts, biases = [], []
+    parts, biases, nbs = [], [], []
     for model, d in df.groupby("model"):
         e_model = ex[ex.model == model]
         for s in sorted(d[d.common].season.unique()):
@@ -133,12 +197,14 @@ def main() -> int:
                     p_ex = bgm.predict(e_model) if len(e_model) else e_model
                     bias = citizen_bias(p_ex[p_ex.season != s]) if len(p_ex) else pd.DataFrame()
                     biases.append(bias.assign(model=model, season=s, held_out=h, mode=name))
-                    p_ex_s = p_ex[p_ex.season == s].copy()
-                    raw_ex = p_ex_s.copy()
-                    for v in ["t2m", "td2m"]:
-                        b = bias[bias["var"] == v].set_index(["station_id", "hour"])["mean"]
-                        k = pd.MultiIndex.from_frame(p_ex_s[["station_id", "hour"]])
-                        p_ex_s[f"{v}_obs"] = p_ex_s[f"{v}_obs"].to_numpy() - b.reindex(k).to_numpy()
+                    raw_ex = p_ex[p_ex.season == s].copy()
+                    p_ex_s = apply_offsets(raw_ex, bias)
+                    other = d[(d.season != s) & (d.station_id != h)]
+                    nb = neighbour_offsets(bgm.predict(other), p_ex[p_ex.season != s] if len(p_ex) else p_ex,
+                                           pos, officials)
+                    nbs.append(nb.assign(model=model, season=s, held_out=h, mode=name))
+                    nb_ex = apply_offsets(raw_ex, nb)
+                    nb50_ex = apply_offsets(raw_ex, nb, 0.5)
                     cols = ["t2m_bg", "td2m_bg", "t2m_obs", "td2m_obs"]
 
                     def wide(frames):
@@ -147,6 +213,8 @@ def main() -> int:
 
                     w_corr = wide([p_off, p_ex_s])
                     w_raw = wide([p_off, raw_ex])
+                    w_nb = wide([p_off, nb_ex])
+                    w_nb50 = wide([p_off, nb50_ex])
                     present = set(w_corr["t2m_bg"].columns)
                     if h not in present:
                         break
@@ -158,7 +226,10 @@ def main() -> int:
                     setups = {"official": (w_corr, off, [])}
                     for r in R_CITIZEN:
                         setups[f"citizen_r{r:g}"] = (w_corr, off + cit, [r] * len(cit))
-                    setups["citizen_nobias_r1"] = (w_raw, off + cit, [1.0] * len(cit))
+                    for r in (0.5, 1.0):
+                        setups[f"citizen_nobias_r{r:g}"] = (w_raw, off + cit, [r] * len(cit))
+                        setups[f"citizen_nb_r{r:g}"] = (w_nb, off + cit, [r] * len(cit))
+                        setups[f"citizen_nb50_r{r:g}"] = (w_nb50, off + cit, [r] * len(cit))
                     for label, (w, use, r_cit) in setups.items():
                         if not use:
                             continue
@@ -190,6 +261,11 @@ def main() -> int:
     b = pd.concat(biases, ignore_index=True)
     b_sum = (b[b["mode"] == "cov"].groupby(["model", "station_id", "var", "hour"])["mean"]
              .agg(["mean", "std"]).round(2).reset_index())
+    nb_all = pd.concat(nbs, ignore_index=True)
+    nb_sum = (nb_all[nb_all["mode"] == "cov"].groupby(["model", "station_id", "var", "hour"])["mean"]
+              .agg(["mean", "std"]).round(2).reset_index())
+    nb_sum.to_csv(args.out / "extra_neighbour_offsets_folds.csv", index=False)
+    write_live_offsets(df, ex, st, pos, args.out / "citizen_offsets.json")
     s1.to_csv(args.out / "extra_stations.csv", index=False)
     s_st.to_csv(args.out / "extra_stations_by_station.csv", index=False)
     b_sum.to_csv(args.out / "extra_bias.csv", index=False)
@@ -212,6 +288,10 @@ def main() -> int:
         "## Citizen biases (observed - background, deg C, mean over held-out folds; land-cover mode)",
         "",
         to_md(b_sum[b_sum.hour == 6]),
+        "",
+        "## Neighbour offsets (observed - official-station analysis, deg C, at 06 UTC; land-cover mode)",
+        "",
+        to_md(nb_sum[nb_sum.hour == 6]),
         "",
     ]
     (args.out / "extra_stations.md").write_text("\n".join(md))

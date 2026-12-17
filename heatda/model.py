@@ -126,11 +126,13 @@ def oi_weights(target_lat, target_lon, obs_lat, obs_lon, length_km: float, ratio
     """OI gain matrix W (n_target x n_obs): increment = W @ innovations.
 
     B correlation is exp(-r / L); ratio = sigma_o^2 / sigma_b^2 (R = ratio * I in
-    correlation units).
+    correlation units). ratio may be one number or one per observation (e.g.
+    citizen stations get a larger observation error than official ones).
     """
     c_to = np.exp(-distance_km(target_lat, target_lon, obs_lat, obs_lon) / length_km)
     c_oo = np.exp(-distance_km(obs_lat, obs_lon, obs_lat, obs_lon) / length_km)
-    return c_to @ np.linalg.inv(c_oo + ratio * np.eye(len(obs_lat)))
+    r = np.broadcast_to(np.asarray(ratio, float), (len(c_oo),))
+    return c_to @ np.linalg.inv(c_oo + np.diag(r))
 
 
 def analyse(bg_t, bg_td, innov_t, innov_td, weights):
