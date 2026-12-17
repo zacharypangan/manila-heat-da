@@ -54,7 +54,11 @@ CYCLE_GAPS = list(range(0, 73, 6))
 # IFS ENS mean + land cover + OI alerts best at ~40.75 C, below PAGASA's 42 C,
 # because the analysis still runs slightly cool on the hottest afternoons.
 ALERT_C = {"ifs-ens": 40.75}
-CITIZEN_RATIO = 1.0  # citizen error ratio (0.25-2 all similar in the Dec 2026 test)
+# Citizen error ratio and bias correction: best in the held-out test (job 231,
+# Dec 2026) was half the neighbour offset with ratio 0.5 for IFS ENS + land
+# cover (MAE 1.21 vs 1.40 without citizens); for AIFS raw reports were best.
+CITIZEN_RATIO = 0.5
+CITIZEN_MODE = {"ifs-ens": "nb50", "aifs-single": "raw"}
 CITIZEN_OFFSETS = ROOT / "analysis" / "results" / "citizen_offsets.json"
 MODEL_NAME = {"aifs-single": "aifs-single", "ifs-ens": "ifs-ens-mean",
               "ifs-0p25": "ifs-ens-control", "ifs-0p1": "ifs-ens-control"}
@@ -199,13 +203,15 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=Path("data/live"))
     ap.add_argument("--citizens", type=Path, default=None,
                     help="folder of obs/archive_obs.py output (cwop_*.parquet); default <data>/obs_live")
-    ap.add_argument("--citizen-mode", default="nb", choices=["raw", "nb", "nb50", "off"],
-                    help="citizen bias correction against the official stations (see analysis/results)")
+    ap.add_argument("--citizen-mode", default=None, choices=["raw", "nb", "nb50", "off"],
+                    help="citizen bias correction against the official stations (default: best per product)")
     ap.add_argument("--place", default="none", choices=["none", "lst", "lst_prior", "covariates"],
                     help="place correction for the background (see analysis/results)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     sys.path.insert(0, str(ROOT / "analysis"))
+    if args.citizen_mode is None:
+        args.citizen_mode = CITIZEN_MODE.get(args.product, "nb50")
     args.out.mkdir(parents=True, exist_ok=True)
 
     fc = latest_run(args.data / "ecmwf" / "ph", args.product)
