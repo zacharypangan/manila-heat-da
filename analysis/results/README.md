@@ -135,3 +135,21 @@ left out (about 4 C too moist).
 - AIFS + land cover is still broken at Sangley Point (+7.9 C), as in
   iteration 2; the citizen stations do not fix that.
 - Port Area (RPM00098425) has no reports in 2024-2026, so it is never scored.
+
+# Citizen bias correction against the official stations (17 Dec 2026, job 231)
+
+Correcting citizen reports by their offset from the official-station analysis
+at their point ("nb"), fitted per station, variable and hour on other seasons:
+
+| day 1 HI MAE, 14:00 PHT | official only | bg offset, r1 | raw, r0.5 | nb, r0.5 | **half nb, r0.5** |
+|---|---|---|---|---|---|
+| IFS ENS mean + land cover | 1.40 | 1.31 | 1.23 | 1.27 | **1.21** |
+| IFS ENS control + land cover | 1.42 | 1.31 | 1.23 | 1.27 | **1.21** |
+| IFS ENS mean, time only | 1.62 | 1.53 | 1.48 | 1.51 | **1.47** |
+| AIFS, time only | 1.71 | 1.66 | **1.55** | 1.64 | 1.59 |
+
+The full offset still over-corrects (the stations' cooler, moister readings are
+partly real local climate), so half of it works best. The live map now uses
+half the neighbour offset with ratio 0.5 for IFS ENS, and raw reports for the
+AIFS fallback. Live offsets (all seasons, all official stations) are in
+`citizen_offsets.json`. Tuned-alert CSI barely moves (0.58-0.61).
