@@ -70,3 +70,34 @@ the PR branches move.
 - Where is the multi-season AIFS ENS EnKF result (job, commit)? It is the
   main input the decision memo lacks.
 - Did the PR #1 rain run use separately fetched fields with `tp`?
+
+## 2026-12-23 (run 2)
+
+**CMORPH check: still could not be done.** `www.ncei.noaa.gov` is still
+blocked by the run's network policy (HTTPS proxy: HTTP 403 "host not
+allowed"; the web fetcher could not resolve the host either). URLs tried:
+
+- https://www.ncei.noaa.gov/data/cmorph-high-resolution-global-precipitation-estimates/access/daily/0.25deg/2026/
+- https://www.ncei.noaa.gov/data/cmorph-high-resolution-global-precipitation-estimates/access/hourly/0.25deg/2026/
+
+Status of August-November 2026 CMORPH: **unknown**. The rerun steps in the
+run 1 entry still apply.
+
+**Review notes:** no update needed. The PR heads have not moved since run 1
+(#1 `fcfbfee`, #2 `3558a83`; #3 and #4 merged on 17 Dec).
+
+**Decision memo:** no change; no new results committed to `main`.
+
+**Upkeep:** added `tests/test_aprs_helpers.py`: APRS day-of-month
+resolution across a year boundary, past a short month and with a few
+minutes of clock skew; `dewpoint_c` as the inverse of `relative_humidity`;
+NaN for invalid inputs. No change to live code. Test suite: 25 passed
+(after `pip install -r requirements.txt pytest`; a fresh container lacks
+`scikit-learn` and the suite fails at collection without it).
+
+**Next:** retry the CMORPH check if the host becomes allowed. Without it,
+the remaining runs have little to do beyond checking whether the PR branches
+moved.
+
+**Open questions:** as in run 1. The main blocker is still the network policy
+for `www.ncei.noaa.gov`.
