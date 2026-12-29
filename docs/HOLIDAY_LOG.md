@@ -105,3 +105,7 @@ for `www.ncei.noaa.gov`.
 ## 2026-12-26 (run 3)
 
 CMORPH check still blocked (`www.ncei.noaa.gov` denied by network policy: proxy HTTP 403 on .../access/daily/0.25deg/2026/, web fetcher cannot resolve the host); PR heads unchanged (#1 `fcfbfee`, #2 `3558a83`), `main` unchanged (`d1edbbf`), so no review or memo update; test suite 25 passed; nothing else useful to add.
+
+## 2026-12-30 (run 4)
+
+CMORPH check still blocked (`www.ncei.noaa.gov` denied by network policy: proxy HTTP 403 on .../access/daily/0.25deg/2026/, web fetcher cannot resolve the host); PR heads unchanged (#1 `fcfbfee`, #2 `3558a83`), `main` unchanged (`d1edbbf`), so no review or memo update; test suite 25 passed; nothing else useful to add.
